@@ -61,8 +61,8 @@ async def humanize_topic(
     topic_name: str,
     chunk_count: int,
     sample_chunks: list[str],
-    llm_api_base: str = "http://10.0.1.17:8005/v1",
-    llm_model: str = "qwen/qwen3.6-35b-a3b",
+    llm_api_base: str = "http://10.0.1.20:8005/v1",
+    llm_model: str = "Qwen/Qwen3.6-35B-A3B",
     max_retries: int = 3,
 ) -> dict[str, Any]:
     """Generate human-readable title and description for a BERTopic topic.
@@ -219,9 +219,9 @@ def _fallback_humanize(
 
 async def humanize_topics_batch(
     topics_data: list[dict[str, Any]],
-    llm_api_base: str = "http://10.0.1.17:8005/v1",
-    llm_model: str = "qwen/qwen3.6-35b-a3b",
-    max_concurrent: int = 2,
+    llm_api_base: str = "http://10.0.1.20:8005/v1",
+    llm_model: str = "Qwen/Qwen3.6-35B-A3B",
+    max_concurrent: int = 16,
 ) -> dict[str, dict[str, Any]]:
     """Humanize multiple topics in parallel using asyncio.gather + Semaphore.
 
@@ -235,7 +235,7 @@ async def humanize_topics_batch(
             - sample_chunks (list[str]) — text excerpts
         llm_api_base: LLM server URL.
         llm_model: Model identifier.
-        max_concurrent: Maximum simultaneous LLM calls (default 2 — LM Studio safe).
+        max_concurrent: Maximum simultaneous LLM calls (default 8 — vLLM/DGX safe).
 
     Returns:
         {key: {"title": ..., "description": ..., "is_relevant": ...}}

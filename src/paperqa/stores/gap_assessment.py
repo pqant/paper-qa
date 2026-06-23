@@ -77,8 +77,10 @@ async def assess_gap_worthiness(
     """
     if not llm_model:
         import os
-        llm_model = os.getenv("LLM_MODEL", "qwen/qwen3.6-35b-a3b")
-    if "/" not in llm_model:
+        llm_model = os.getenv("LLM_MODEL", "Qwen/Qwen3.6-35B-A3B")
+    # litellm requires a provider prefix for local OpenAI-compatible servers.
+    # If the model name doesn't start with a known provider, prepend "openai/".
+    if not any(llm_model.startswith(p) for p in ("openai/", "azure/", "claude/", "gemini/")):
         llm_model = f"openai/{llm_model}"
 
     prompt = _build_assessment_prompt(gap, evidence)

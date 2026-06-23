@@ -124,8 +124,8 @@ async def generate_enriched_report(
     qdrant_url: str = "http://10.0.1.17:6333",
     qdrant_collection: str = "paperbridge_glm_v2",
     embedding_url: str = "http://10.0.1.17:8082",
-    llm_api_base: str = "http://10.0.1.17:8005/v1",
-    llm_model: str = "qwen/qwen3.6-35b-a3b",
+    llm_api_base: str = "http://10.0.1.20:8005/v1",
+    llm_model: str = "Qwen/Qwen3.6-35B-A3B",
     output_dir: str = "./data/gap_analysis",
     tantivy_index_dir: str = "./paper-qa/data/tantivy_index",
     max_gaps: int = 150,
@@ -980,7 +980,7 @@ async def _enrich_candidates(
     # ── Parallel enrichment using asyncio.gather + Semaphore ──
     # Each gap is enriched independently: evidence collection + LLM assessment.
     # We use max_concurrent=2 by default (LM Studio safe). Override via env var.
-    max_concurrent_enrich = int(os.getenv("GAP_ENRICH_MAX_CONCURRENT", "2"))
+    max_concurrent_enrich = int(os.getenv("GAP_ENRICH_MAX_CONCURRENT", "16"))
     max_enrich_retries = int(os.getenv("GAP_ENRICH_MAX_RETRIES", "3"))
     enrich_semaphore = asyncio.Semaphore(max_concurrent_enrich)
 
