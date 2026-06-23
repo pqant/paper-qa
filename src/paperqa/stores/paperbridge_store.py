@@ -74,7 +74,7 @@ class PaperBridgeQdrantStore(VectorStore):
     def __init__(self, **data):
         super().__init__(**data)
         if self.client is None:
-            self.client = AsyncQdrantClient(url="http://192.168.0.28:6333")
+            self.client = AsyncQdrantClient(url="http://10.0.1.17:6333")
 
     # -- Read-only enforcement --
 

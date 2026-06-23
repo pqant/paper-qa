@@ -31,7 +31,7 @@ async def build_index(
     dry_run: bool = False,
     batch_size: int = 500,
 ) -> None:
-    client = AsyncQdrantClient(url="http://192.168.0.28:6333")
+    client = AsyncQdrantClient(url="http://10.0.1.17:6333")
     collection = "paperbridge_glm_v2"
 
     info = await client.get_collection(collection)

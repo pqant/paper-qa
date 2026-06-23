@@ -240,7 +240,7 @@ class DeterministicGapExtractor:
 
     def __init__(
         self,
-        qdrant_url: str = "http://192.168.0.28:6333",
+        qdrant_url: str = "http://10.0.1.17:6333",
         qdrant_collection: str = "paperbridge_glm_v2",
     ):
         self.qdrant_url = qdrant_url

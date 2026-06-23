@@ -88,7 +88,7 @@ def collect_candidate_gaps(
 
 async def validate_candidate(
     candidate: dict,
-    llm_api_base: str = "http://192.168.0.28:8005/v1",
+    llm_api_base: str = "http://10.0.1.17:8005/v1",
 ) -> dict:
     """Validate a gap candidate with paperbridge_agent_query.
 
@@ -130,7 +130,7 @@ async def synthesize_gaps(
     openalex_result: OpenAlexResult,
     novelpy_result: NovelpyResult,
     output_dir: str = "./data/gap_analysis/report",
-    llm_api_base: str = "http://192.168.0.28:8005/v1",
+    llm_api_base: str = "http://10.0.1.17:8005/v1",
     max_candidates: int = 20,
 ) -> GapReport:
     """Validate gap candidates and produce final report.

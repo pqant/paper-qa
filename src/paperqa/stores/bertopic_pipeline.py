@@ -76,7 +76,7 @@ class FilterStats:
 async def extract_filtered_chunks(
     domain_filter: EmbeddingDomainFilter,
     collection_name: str = "paperbridge_glm_v2",
-    qdrant_url: str = "http://192.168.0.28:6333",
+    qdrant_url: str = "http://10.0.1.17:6333",
     batch_size: int = 500,
     min_relevance: float | None = None,
     output_dir: str | None = None,
@@ -290,6 +290,8 @@ def fit_bertopic(
         metric="euclidean",
         cluster_selection_method="eom",
         prediction_data=True,
+        approx_min_span_tree=False,  # Deterministic: use exact MST
+        core_dist_n_jobs=1,           # Single-thread for determinism
     )
 
     logger.info("Fitting BERTopic...")
@@ -393,7 +395,7 @@ def fit_bertopic(
 
 async def run_bertopic(
     qdrant_collection: str = "paperbridge_glm_v2",
-    qdrant_url: str = "http://192.168.0.28:6333",
+    qdrant_url: str = "http://10.0.1.17:6333",
     output_dir: str = "./data/gap_analysis/bertopic",
     domain_filter: EmbeddingDomainFilter | None = None,
     min_relevance: float | None = None,

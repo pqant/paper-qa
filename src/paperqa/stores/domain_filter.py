@@ -65,7 +65,7 @@ class EmbeddingDomainFilter:
         cross_domain_threshold: float | None = None,
     ):
         self._api_base = embedding_api_base or os.getenv(
-            "EMBEDDING_API_BASE", "http://192.168.0.28:8082/v1"
+            "EMBEDDING_API_BASE", "http://10.0.1.17:8082/v1"
         )
         self._model = embedding_model or os.getenv(
             "EMBEDDING_MODEL", "hf.co/Qwen/Qwen3-Embedding-8B-GGUF:F16"

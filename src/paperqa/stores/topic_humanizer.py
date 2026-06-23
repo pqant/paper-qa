@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any
 
 import httpx
@@ -62,6 +63,7 @@ async def humanize_topic(
     sample_chunks: list[str],
     llm_api_base: str = "http://10.0.1.17:8005/v1",
     llm_model: str = "qwen/qwen3.6-35b-a3b",
+    max_retries: int = 3,
 ) -> dict[str, Any]:
     """Generate human-readable title and description for a BERTopic topic.
 
@@ -73,6 +75,7 @@ async def humanize_topic(
         sample_chunks: 3-5 text excerpts from chunks in this cluster.
         llm_api_base: LLM server URL.
         llm_model: Model identifier.
+        max_retries: Number of retry attempts on transient failures.
 
     Returns:
         {"title": "...", "description": "...", "is_relevant": bool}
@@ -91,34 +94,51 @@ async def humanize_topic(
         sample_text=sample_text,
     )
 
-    try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            response = await client.post(
-                f"{llm_api_base}/chat/completions",
-                json={
-                    "model": llm_model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": 4096,
-                    "temperature": 0.1,
-                },
+    for attempt in range(max_retries + 1):
+        try:
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                response = await client.post(
+                    f"{llm_api_base}/chat/completions",
+                    json={
+                        "model": llm_model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "max_tokens": 4096,
+                        "temperature": 0.1,
+                    },
+                )
+                response.raise_for_status()
+
+                msg = response.json()["choices"][0]["message"]
+                content = msg.get("content", "") or ""
+                reasoning = msg.get("reasoning_content", "") or ""
+
+                result = _extract_json(content) or _extract_json(reasoning)
+                if result and "title" in result:
+                    return {
+                        "title": result["title"],
+                        "description": result.get("description", ""),
+                        "is_relevant": result.get("is_relevant", True),
+                    }
+
+            # Response OK but couldn't extract JSON — retry
+            logger.warning(
+                "Topic %d: couldn't extract JSON from LLM response (attempt %d/%d)",
+                topic_id, attempt + 1, max_retries + 1,
             )
-            response.raise_for_status()
 
-            msg = response.json()["choices"][0]["message"]
-            content = msg.get("content", "") or ""
-            reasoning = msg.get("reasoning_content", "") or ""
-
-            result = _extract_json(content) or _extract_json(reasoning)
-            if result and "title" in result:
-                return {
-                    "title": result["title"],
-                    "description": result.get("description", ""),
-                    "is_relevant": result.get("is_relevant", True),
-                }
-
-    except Exception as e:
-        logger.warning("Topic humanization failed for topic %d (%s): %s",
-                        topic_id, topic_name[:40], e)
+        except Exception as e:
+            if attempt < max_retries:
+                wait = 2 ** (attempt + 1)  # 2s, 4s, 8s
+                logger.warning(
+                    "Topic %d (%s) attempt %d failed: %s — retrying in %ds",
+                    topic_id, topic_name[:40], attempt + 1, e, wait,
+                )
+                await asyncio.sleep(wait)
+            else:
+                logger.warning(
+                    "Topic humanization failed for topic %d (%s) after %d attempts: %s",
+                    topic_id, topic_name[:40], max_retries + 1, e,
+                )
 
     return _fallback_humanize(topic_words, topic_name, chunk_count)
 
@@ -201,7 +221,7 @@ async def humanize_topics_batch(
     topics_data: list[dict[str, Any]],
     llm_api_base: str = "http://10.0.1.17:8005/v1",
     llm_model: str = "qwen/qwen3.6-35b-a3b",
-    max_concurrent: int = 4,
+    max_concurrent: int = 2,
 ) -> dict[str, dict[str, Any]]:
     """Humanize multiple topics in parallel using asyncio.gather + Semaphore.
 
@@ -215,7 +235,7 @@ async def humanize_topics_batch(
             - sample_chunks (list[str]) — text excerpts
         llm_api_base: LLM server URL.
         llm_model: Model identifier.
-        max_concurrent: Maximum simultaneous LLM calls (default 4).
+        max_concurrent: Maximum simultaneous LLM calls (default 2 — LM Studio safe).
 
     Returns:
         {key: {"title": ..., "description": ..., "is_relevant": ...}}

@@ -141,9 +141,9 @@ async def get_system_status():
         last_analysis = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
 
     # Real health checks
-    qdrant_url = os.getenv("QDRANT_URL", "http://192.168.0.28:6333").rstrip("/")
-    llm_url = os.getenv("LLM_URL", "http://192.168.0.28:8005").rstrip("/")
-    embedding_url = os.getenv("EMBEDDING_URL", "http://192.168.0.28:8082").rstrip("/")
+    qdrant_url = os.getenv("QDRANT_URL", "http://10.0.1.17:6333").rstrip("/")
+    llm_url = os.getenv("LLM_URL", "http://10.0.1.17:8005").rstrip("/")
+    embedding_url = os.getenv("EMBEDDING_URL", "http://10.0.1.17:8082").rstrip("/")
 
     async def check(url: str) -> str:
         try:
@@ -196,7 +196,7 @@ async def get_system_status():
 @app.get("/api/proxy/qdrant/{path:path}")
 async def proxy_qdrant(path: str):
     """Proxy health check to Qdrant."""
-    qdrant_url = os.getenv("QDRANT_URL", "http://192.168.0.28:6333").rstrip("/")
+    qdrant_url = os.getenv("QDRANT_URL", "http://10.0.1.17:6333").rstrip("/")
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.get(f"{qdrant_url}/{path}")
@@ -208,7 +208,7 @@ async def proxy_qdrant(path: str):
 @app.get("/api/proxy/llm/{path:path}")
 async def proxy_llm(path: str):
     """Proxy health check to LLM server."""
-    llm_url = os.getenv("LLM_URL", "http://192.168.0.28:8005").rstrip("/")
+    llm_url = os.getenv("LLM_URL", "http://10.0.1.17:8005").rstrip("/")
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.get(f"{llm_url}/v1/{path}")
@@ -220,7 +220,7 @@ async def proxy_llm(path: str):
 @app.get("/api/proxy/embedding/{path:path}")
 async def proxy_embedding(path: str):
     """Proxy health check to Embedding server."""
-    embedding_url = os.getenv("EMBEDDING_URL", "http://192.168.0.28:8082").rstrip("/")
+    embedding_url = os.getenv("EMBEDDING_URL", "http://10.0.1.17:8082").rstrip("/")
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.get(f"{embedding_url}/v1/{path}")
@@ -412,10 +412,10 @@ async def _run_gap_analysis_task(run_id: str):
         paperqa_root = Path(__file__).resolve().parent.parent.parent
 
         await generate_enriched_report(
-            qdrant_url="http://192.168.0.28:6333",
+            qdrant_url="http://10.0.1.17:6333",
             qdrant_collection="paperbridge_glm_v2",
-            embedding_url="http://192.168.0.28:8082",
-            llm_api_base="http://192.168.0.28:8005/v1",
+            embedding_url="http://10.0.1.17:8082",
+            llm_api_base="http://10.0.1.17:8005/v1",
             llm_model="qwen3.6-35b-a3b",
             output_dir=str(paperqa_root / "data" / "gap_analysis_integration_run"),
             tantivy_index_dir=str(paperqa_root / "data" / "tantivy_index"),
@@ -468,12 +468,22 @@ async def get_coverage_matrix():
         with open(report_path, encoding="utf-8") as f:
             data = json.load(f)
         corpus_stats = data.get("corpus_stats", {})
+        if not isinstance(corpus_stats, dict):
+            corpus_stats = {}
+        # summary may be a string (human-readable) or dict — handle both
         summary = data.get("summary", {})
-        yearly = summary.get("yearly_distribution", {})
+        if isinstance(summary, dict):
+            yearly = summary.get("yearly_distribution", {})
+            total_topics = summary.get("total_topics", corpus_stats.get("total_topics", 994))
+            sparse_topics = summary.get("sparse_topics", corpus_stats.get("sparse_topics", 750))
+        else:
+            yearly = {}
+            total_topics = corpus_stats.get("total_topics", 994)
+            sparse_topics = corpus_stats.get("sparse_topics", 750)
         return {
             "total_chunks": corpus_stats.get("total_chunks", 175349),
-            "total_topics": summary.get("total_topics", 994),
-            "sparse_topics": summary.get("sparse_topics", 750),
+            "total_topics": total_topics,
+            "sparse_topics": sparse_topics,
             "coverage_ratio": corpus_stats.get("domain_filter_pass_rate", 0.269),
             "yearly_distribution": yearly,
         }

@@ -2,9 +2,9 @@
 
 Tests the full PaperQA2 pipeline against our PaperBridge Qdrant corpus.
 Requires:
-  - Qdrant at http://192.168.0.28:6333 (paperbridge_glm_v2 collection)
+  - Qdrant at http://10.0.1.17:6333 (paperbridge_glm_v2 collection)
   - Ollama embedding server at http://localhost:8082
-  - llama.cpp LLM at http://192.168.0.64:8080 (for aquery test)
+  - llama.cpp LLM at http://10.0.1.20:8080 (for aquery test)
 
 Run:
   PYTHONPATH=src pytest tests/test_paperbridge_store.py -v --timeout=600
@@ -189,7 +189,7 @@ class TestPaperBridgeDocs:
                     "model_name": "openai/Qwen3.6-27B",
                     "litellm_params": {
                         "model": "openai/Qwen3.6-27B",
-                        "api_base": "http://192.168.0.64:8080/v1",
+                        "api_base": "http://10.0.1.20:8080/v1",
                         "temperature": 0.0,
                         "timeout": 600,
                     },

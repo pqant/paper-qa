@@ -74,7 +74,7 @@ class GapReport:
 async def run_gap_analysis(
     qdrant_collection: str = "paperbridge_glm_v2",
     output_dir: str = "./data/gap_analysis/",
-    llm_api_base: str = "http://192.168.0.28:8005/v1",
+    llm_api_base: str = "http://10.0.1.17:8005/v1",
 ) -> GapReport:
     """Run gap analysis via the enriched report pipeline.
 

@@ -6,13 +6,13 @@
 
 **Architecture:** 5-component pipeline executed sequentially — BERTopic (topic discovery) → Gap-Language (explicit gaps) → OpenAlex (external taxonomy) → Novelpy (novelty scoring) → LLM Synthesis (validation + report). Each component is a standalone module in `src/paperqa/stores/`, tested independently, orchestrated by `gap_analysis.py`.
 
-**Tech Stack:** BERTopic, UMAP, HDBSCAN, pyalex, novelpy, pandas, numpy, PaperQA2 (`paperbridge_agent_query`), Tantivy (`SearchIndex`), Qdrant, LLM (Qwen3.6-35B-A3B at 192.168.0.28:8005)
+**Tech Stack:** BERTopic, UMAP, HDBSCAN, pyalex, novelpy, pandas, numpy, PaperQA2 (`paperbridge_agent_query`), Tantivy (`SearchIndex`), Qdrant, LLM (Qwen3.6-35B-A3B at 10.0.1.17:8005)
 
 **Infrastructure:**
 | Component | URL | Usage |
 |-----------|-----|-------|
-| LLM | `http://192.168.0.28:8005/v1` (Qwen3.6-35B-A3B) | LLM synthesis, concept extraction |
-| Qdrant | `http://192.168.0.28:6333` (175K chunks, 4096-dim) | Chunk + embedding retrieval |
+| LLM | `http://10.0.1.17:8005/v1` (Qwen3.6-35B-A3B) | LLM synthesis, concept extraction |
+| Qdrant | `http://10.0.1.17:6333` (175K chunks, 4096-dim) | Chunk + embedding retrieval |
 | Embedding | `http://localhost:8082` (Qwen3-Embedding-8B) | Gap-language clustering |
 | Tantivy | `./data/tantivy_index/paperbridge_index/` (9987 docs) | Gap-language keyword search |
 
@@ -187,7 +187,7 @@ class GapReport:
 async def run_gap_analysis(
     qdrant_collection: str = "paperbridge_glm_v2",
     output_dir: str = "./data/gap_analysis/",
-    llm_api_base: str = "http://192.168.0.28:8005/v1",
+    llm_api_base: str = "http://10.0.1.17:8005/v1",
 ) -> GapReport:
     """Run the full gap analysis pipeline.
 
@@ -330,7 +330,7 @@ logger = logging.getLogger(__name__)
 
 async def extract_chunks_from_qdrant(
     collection_name: str = "paperbridge_glm_v2",
-    qdrant_url: str = "http://192.168.0.28:6333",
+    qdrant_url: str = "http://10.0.1.17:6333",
     batch_size: int = 500,
 ) -> tuple[list[str], list[np.ndarray], list[int]]:
     """Scroll all chunks from Qdrant, return texts, embeddings, years.
@@ -1287,7 +1287,7 @@ def collect_candidate_gaps(
 
 async def validate_candidate(
     candidate: dict,
-    llm_api_base: str = "http://192.168.0.28:8005/v1",
+    llm_api_base: str = "http://10.0.1.17:8005/v1",
 ) -> dict:
     """Validate a gap candidate with paperbridge_agent_query.
 
@@ -1371,7 +1371,7 @@ async def synthesize_gaps(
     openalex_result,
     novelpy_result,
     output_dir: str = "./data/gap_analysis/report",
-    llm_api_base: str = "http://192.168.0.28:8005/v1",
+    llm_api_base: str = "http://10.0.1.17:8005/v1",
     max_candidates: int = 20,
 ) -> GapReport:
     """Validate gap candidates and produce final report.
@@ -1669,7 +1669,7 @@ async def main(output_dir: str, llm_api_base: str) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run Phase 2 gap analysis")
     parser.add_argument("--output-dir", default="./data/gap_analysis/")
-    parser.add_argument("--llm-api-base", default="http://192.168.0.28:8005/v1")
+    parser.add_argument("--llm-api-base", default="http://10.0.1.17:8005/v1")
     args = parser.parse_args()
     asyncio.run(main(args.output_dir, args.llm_api_base))
 ```
@@ -1783,8 +1783,8 @@ No TBD/TODO found. All code blocks contain complete implementations. All file pa
 - `NovelpyResult` defined in Task 2, used in Tasks 6, 7
 - `GapReport` defined in Task 2, used in Task 7
 - `run_gap_analysis` orchestrator in Task 2 calls all component `run_*` functions
-- LLM API base consistently `http://192.168.0.28:8005/v1`
-- Qdrant URL consistently `http://192.168.0.28:6333`
+- LLM API base consistently `http://10.0.1.17:8005/v1`
+- Qdrant URL consistently `http://10.0.1.17:6333`
 - Embedding consistently `http://localhost:8082`
 - `max_concurrent_requests=1` respected (all LLM calls sequential)
 

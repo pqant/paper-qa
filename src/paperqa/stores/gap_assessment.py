@@ -77,7 +77,7 @@ async def assess_gap_worthiness(
     """
     if not llm_model:
         import os
-        llm_model = os.getenv("LLM_MODEL", "qwen3.6-35b-a3b")
+        llm_model = os.getenv("LLM_MODEL", "qwen/qwen3.6-35b-a3b")
     if "/" not in llm_model:
         llm_model = f"openai/{llm_model}"
 

@@ -307,7 +307,7 @@ async def run_paper_oriented_gap_pipeline(
 # Convenience function for direct import
 async def run_gap_analysis_for_papers(
     output_dir: str = "./data/gap_analysis/pipeline_output",
-    llm_api_base: str = "http://192.168.0.28:8005/v1",
+    llm_api_base: str = "http://10.0.1.17:8005/v1",
 ) -> PipelineResult:
     """
     Convenience function to run gap analysis for paper production.

@@ -127,7 +127,7 @@ async def compute_coverage_embedding(
     topic_result: TopicResult,
     embedding_api_base: str | None = None,
     embedding_model: str | None = None,
-    similarity_threshold: float = 0.65,
+    similarity_threshold: float = 0.55,
 ) -> tuple[list[dict], list[dict]]:
     """Match BERTopic topics to OpenAlex topics via embedding cosine similarity.
 
@@ -140,7 +140,7 @@ async def compute_coverage_embedding(
     import httpx
     import numpy as np
 
-    api_base = embedding_api_base or os.getenv("EMBEDDING_API_BASE", "http://192.168.0.28:8082/v1")
+    api_base = embedding_api_base or os.getenv("EMBEDDING_API_BASE", "http://10.0.1.17:8082/v1")
     model = embedding_model or os.getenv("EMBEDDING_MODEL", "hf.co/Qwen/Qwen3-Embedding-8B-GGUF:F16")
 
     # Build BERTopic topic labels: "keyword1 keyword2 keyword3 ..."
@@ -217,11 +217,18 @@ async def compute_coverage_embedding(
         global_count = topic.get("works_count", 1)
         ratio = our_count / max(global_count, 1)
 
+        # NOTE: our_count = chunks in best-matching BERTopic cluster.
+        # global_count = OpenAlex works (papers). These are incomparable units.
+        # The ratio is misleading (25 chunks / 50000 works = 0.0005 always).
+        # Use binary coverage instead: 1 if we have any chunks, 0 if none.
+        has_coverage = our_count > 0
+
         entry = {
             "topic_name": topic["display_name"],
             "our_count": our_count,
             "global_count": global_count,
             "ratio": round(ratio, 4),
+            "has_coverage": has_coverage,
             "best_match_similarity": round(best_sim, 4),
             "best_match_topic": " ".join(topic_result.topics.get(best_bertopic_id, [])[:5]),
         }
@@ -233,6 +240,7 @@ async def compute_coverage_embedding(
                 "our_count": 0,
                 "global_count": global_count,
                 "ratio": 0.0,
+                "has_coverage": False,
                 "best_match_similarity": round(best_sim, 4),
             })
 

@@ -42,6 +42,6 @@ async def main(output_dir: str, llm_api_base: str) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run Phase 2 gap analysis")
     parser.add_argument("--output-dir", default="./data/gap_analysis/")
-    parser.add_argument("--llm-api-base", default="http://192.168.0.28:8005/v1")
+    parser.add_argument("--llm-api-base", default="http://10.0.1.17:8005/v1")
     args = parser.parse_args()
     asyncio.run(main(args.output_dir, args.llm_api_base))

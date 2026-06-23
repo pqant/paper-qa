@@ -21,8 +21,8 @@
 
 | Servis | URL | Model | Ne Ise Yarar |
 |--------|-----|-------|--------------|
-| **LLM** | `192.168.0.28:8005` | Qwen3.6-35B-A3B | Soru-cevap, arama query uretimi, gap validasyonu |
-| **Qdrant** | `192.168.0.28:6333` | — | 175,349 chunk, 4096-dim embedding (vektor veritabani) |
+| **LLM** | `10.0.1.17:8005` | Qwen3.6-35B-A3B | Soru-cevap, arama query uretimi, gap validasyonu |
+| **Qdrant** | `10.0.1.17:6333` | — | 175,349 chunk, 4096-dim embedding (vektor veritabani) |
 | **Embedding** | `localhost:8082` | Qwen3-Embedding-8B | Metin → 4096 boyutlu vektor |
 | **Tantivy** | `./data/tantivy_index/` | — | 192 PDF tam metin arama |
 | **OpenAlex** | `api.openalex.org` | — | Global akademik konu taksonomisi |
@@ -121,7 +121,7 @@ from paperqa.stores import paperbridge_agent_query
 async def main():
     result = await paperbridge_agent_query(
         query="What are the main algorithms for 3D bin packing?",
-        llm_api_base="http://192.168.0.28:8005/v1",
+        llm_api_base="http://10.0.1.17:8005/v1",
     )
 
     print("CEVAP:", result.session.answer)
@@ -147,7 +147,7 @@ from paperqa.stores import paperbridge_agent_query
 async def m():
     r = await paperbridge_agent_query(
         query="3D bin packing algoritmalar?",
-        llm_api_base="http://192.168.0.28:8005/v1"
+        llm_api_base="http://10.0.1.17:8005/v1"
     )
     print(r.session.answer)
 
@@ -162,7 +162,7 @@ from paperqa.stores import paperbridge_contracrow
 
 result = await paperbridge_contracrow(
     claim="Genetik algoritmalar 3D bin packing'ta en iyi sonuc verir",
-    llm_api_base="http://192.168.0.28:8005/v1",
+    llm_api_base="http://10.0.1.17:8005/v1",
 )
 # Donus: SUPPORTED / CONTRADICTED / INSUFFICIENT_EVIDENCE
 ```
@@ -395,7 +395,7 @@ Freight Transport Logistics:            62,111 work
 cd paper-qa
 PYTHONPATH=src python3 scripts/run_gap_analysis.py \
     --output-dir ./data/gap_analysis/ \
-    --llm-api-base http://192.168.0.28:8005/v1
+    --llm-api-base http://10.0.1.17:8005/v1
 
 # Python'dan
 PYTHONPATH=src python3 -c '
@@ -406,7 +406,7 @@ async def m():
     report = await run_gap_analysis(
         qdrant_collection="paperbridge_glm_v2",
         output_dir="./data/gap_analysis/",
-        llm_api_base="http://192.168.0.28:8005/v1",
+        llm_api_base="http://10.0.1.17:8005/v1",
     )
     for gap in report.gaps:
         print(f"[{gap.confidence:.2f}] {gap.title}")
@@ -599,12 +599,12 @@ PYTHONPATH=src pytest \
 ```bash
 # Zorunlu
 export OPENAI_API_KEY="sk-local-dummy"       # Local LLM icin dummy key
-export QDRANT_URL="http://192.168.0.28:6333"
+export QDRANT_URL="http://10.0.1.17:6333"
 export EMBEDDING_API_BASE="http://localhost:8082"
-export LLM_URL="http://192.168.0.28:8005/v1"
+export LLM_URL="http://10.0.1.17:8005/v1"
 
 # Opsiyonel
-export QWEN35_VLLM_URL="http://192.168.0.28:8001/v1"
+export QWEN35_VLLM_URL="http://10.0.1.17:8001/v1"
 export QWEN35_MODEL_NAME="qwen/qwen3.5-9b"
 export QWEN35_PAGE_DPI="200"
 export ENABLE_RATE_LIMIT="false"

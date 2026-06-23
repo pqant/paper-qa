@@ -979,8 +979,9 @@ async def _enrich_candidates(
 
     # ── Parallel enrichment using asyncio.gather + Semaphore ──
     # Each gap is enriched independently: evidence collection + LLM assessment.
-    # We use max_concurrent=4 to avoid overwhelming the LLM server.
-    max_concurrent_enrich = int(os.getenv("GAP_ENRICH_MAX_CONCURRENT", "4"))
+    # We use max_concurrent=2 by default (LM Studio safe). Override via env var.
+    max_concurrent_enrich = int(os.getenv("GAP_ENRICH_MAX_CONCURRENT", "2"))
+    max_enrich_retries = int(os.getenv("GAP_ENRICH_MAX_RETRIES", "3"))
     enrich_semaphore = asyncio.Semaphore(max_concurrent_enrich)
 
     async def _enrich_single_gap(i: int, cand: dict[str, Any]):
@@ -1027,13 +1028,31 @@ async def _enrich_candidates(
                 evidence_sources=cand["evidence_sources"],
             )
 
-            # Step 1: Collect evidence from Qdrant
-            try:
-                evidence = await collector.collect_evidence_for_gap(
-                    gap=gap_candidate,
-                    embedding_model=embedding_model,
-                    max_chunks=50,
-                )
+            # Step 1: Collect evidence from Qdrant (with retry)
+            evidence = None
+            for e_attempt in range(max_enrich_retries + 1):
+                try:
+                    evidence = await collector.collect_evidence_for_gap(
+                        gap=gap_candidate,
+                        embedding_model=embedding_model,
+                        max_chunks=50,
+                    )
+                    break
+                except Exception as e:
+                    if e_attempt < max_enrich_retries:
+                        wait = 2 ** (e_attempt + 1)
+                        logger.warning(
+                            "Evidence fetch for %s attempt %d failed: %s — retry in %ds",
+                            gap_id, e_attempt + 1, e, wait,
+                        )
+                        await asyncio.sleep(wait)
+                    else:
+                        logger.warning(
+                            "Evidence collection failed for %s after %d attempts: %s",
+                            gap_id, max_enrich_retries + 1, e,
+                        )
+
+            if evidence is not None:
                 supporting_chunks = [
                     {
                         "text": ch.text,
@@ -1048,38 +1067,49 @@ async def _enrich_candidates(
                 unique_papers = evidence.unique_papers
                 coverage_ratio = evidence.coverage_ratio
                 top_papers = evidence.top_relevant_papers[:10]
-            except Exception as e:
-                logger.warning("Evidence collection failed for %s: %s", gap_id, e)
+            else:
                 supporting_chunks = []
                 yearly_dist = {}
                 unique_papers = 0
                 coverage_ratio = 0.0
                 top_papers = []
-                evidence = None
 
-            # Step 2: LLM worthiness assessment
+            # Step 2: LLM worthiness assessment (with retry)
             llm_assessment_dict: dict[str, Any] | None = None
             if evidence is not None:
-                try:
-                    assessment = await assess_gap_worthiness(
-                        gap=gap_candidate,
-                        evidence=evidence,
-                        llm_api_base=llm_api_base,
-                        llm_model=llm_model if "/" in llm_model else f"openai/{llm_model}",
-                    )
-                    llm_assessment_dict = {
-                        "paper_worthy": assessment.paper_worthy,
-                        "confidence": assessment.confidence,
-                        "recommended_paper_type": assessment.recommended_paper_type,
-                        "reasoning": assessment.reasoning,
-                        "concerns": assessment.concerns,
-                        "suggested_focus": assessment.suggested_focus,
-                        "gap_explanation": assessment.gap_explanation,
-                        "evidence_verified": assessment.evidence_verified,
-                        "verification_notes": assessment.verification_notes,
-                    }
-                except Exception as e:
-                    logger.warning("LLM assessment failed for %s: %s", gap_id, e)
+                for a_attempt in range(max_enrich_retries + 1):
+                    try:
+                        assessment = await assess_gap_worthiness(
+                            gap=gap_candidate,
+                            evidence=evidence,
+                            llm_api_base=llm_api_base,
+                            llm_model=llm_model if "/" in llm_model else f"openai/{llm_model}",
+                        )
+                        llm_assessment_dict = {
+                            "paper_worthy": assessment.paper_worthy,
+                            "confidence": assessment.confidence,
+                            "recommended_paper_type": assessment.recommended_paper_type,
+                            "reasoning": assessment.reasoning,
+                            "concerns": assessment.concerns,
+                            "suggested_focus": assessment.suggested_focus,
+                            "gap_explanation": assessment.gap_explanation,
+                            "evidence_verified": assessment.evidence_verified,
+                            "verification_notes": assessment.verification_notes,
+                        }
+                        break
+                    except Exception as e:
+                        if a_attempt < max_enrich_retries:
+                            wait = 2 ** (a_attempt + 1)
+                            logger.warning(
+                                "LLM assessment for %s attempt %d failed: %s — retry in %ds",
+                                gap_id, a_attempt + 1, e, wait,
+                            )
+                            await asyncio.sleep(wait)
+                        else:
+                            logger.warning(
+                                "LLM assessment failed for %s after %d attempts: %s",
+                                gap_id, max_enrich_retries + 1, e,
+                            )
 
             return EnrichedGap(
                 id=gap_id,

@@ -50,7 +50,7 @@ async def extract_gap_chunks(
     """
     import os
 
-    _qdrant_url = qdrant_url or os.getenv("QDRANT_URL", "http://192.168.0.28:6333")
+    _qdrant_url = qdrant_url or os.getenv("QDRANT_URL", "http://10.0.1.17:6333")
     _collection = qdrant_collection or os.getenv("QDRANT_COLLECTION", "paperbridge_glm_v2")
 
     index = SearchIndex(
@@ -177,7 +177,10 @@ async def cluster_gap_chunks(
             texts.append(f"{chunk['title']} {chunk['keyword_matched']}")
 
     try:
-        topic_model = BERTopic(verbose=False)
+        topic_model = BERTopic(
+            verbose=False,
+            min_cluster_size=5,        # Smaller clusters for gap-language (only ~20-50 chunks)
+        )
         topics, _ = topic_model.fit_transform(texts)
 
         topic_info = topic_model.get_topic_info()
