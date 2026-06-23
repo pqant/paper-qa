@@ -6,11 +6,12 @@ into meaningful, actionable research gap descriptions.
 Each topic is sent to the LLM with its keywords and sample chunk excerpts
 so the LLM can infer what the cluster actually represents.
 
-All LLM calls are sequential (max_concurrent_requests=1 constraint).
+Uses asyncio.gather + Semaphore for parallel LLM calls (max_concurrent=4).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -59,8 +60,8 @@ async def humanize_topic(
     topic_name: str,
     chunk_count: int,
     sample_chunks: list[str],
-    llm_api_base: str = "http://192.168.0.28:8005/v1",
-    llm_model: str = "qwen3.6-35b-a3b",
+    llm_api_base: str = "http://10.0.1.17:8005/v1",
+    llm_model: str = "qwen/qwen3.6-35b-a3b",
 ) -> dict[str, Any]:
     """Generate human-readable title and description for a BERTopic topic.
 
@@ -198,10 +199,11 @@ def _fallback_humanize(
 
 async def humanize_topics_batch(
     topics_data: list[dict[str, Any]],
-    llm_api_base: str = "http://192.168.0.28:8005/v1",
-    llm_model: str = "qwen3.6-35b-a3b",
+    llm_api_base: str = "http://10.0.1.17:8005/v1",
+    llm_model: str = "qwen/qwen3.6-35b-a3b",
+    max_concurrent: int = 4,
 ) -> dict[str, dict[str, Any]]:
-    """Humanize multiple topics sequentially.
+    """Humanize multiple topics in parallel using asyncio.gather + Semaphore.
 
     Args:
         topics_data: List of dicts, each with:
@@ -211,29 +213,53 @@ async def humanize_topics_batch(
             - name (str) — raw BERTopic label
             - chunk_count (int)
             - sample_chunks (list[str]) — text excerpts
+        llm_api_base: LLM server URL.
+        llm_model: Model identifier.
+        max_concurrent: Maximum simultaneous LLM calls (default 4).
 
     Returns:
         {key: {"title": ..., "description": ..., "is_relevant": ...}}
     """
     results: dict[str, dict[str, Any]] = {}
+    semaphore = asyncio.Semaphore(max_concurrent)
 
-    for i, topic in enumerate(topics_data):
+    async def _humanize_with_semaphore(i: int, topic: dict[str, Any]):
         key = topic.get("key", str(topic.get("topic_id", i)))
         tid = topic.get("topic_id", i)
-        logger.info(
-            "Humanizing topic %d/%d (key=%s): %s",
-            i + 1, len(topics_data), key, topic.get("name", "")[:50],
-        )
-        result = await humanize_topic(
-            topic_id=tid,
-            topic_words=topic["words"],
-            topic_name=topic["name"],
-            chunk_count=topic["chunk_count"],
-            sample_chunks=topic.get("sample_chunks", []),
-            llm_api_base=llm_api_base,
-            llm_model=llm_model,
-        )
-        results[key] = result
+        async with semaphore:
+            logger.info(
+                "Humanizing topic %d/%d (key=%s): %s",
+                i + 1, len(topics_data), key, topic.get("name", "")[:50],
+            )
+            result = await humanize_topic(
+                topic_id=tid,
+                topic_words=topic["words"],
+                topic_name=topic["name"],
+                chunk_count=topic["chunk_count"],
+                sample_chunks=topic.get("sample_chunks", []),
+                llm_api_base=llm_api_base,
+                llm_model=llm_model,
+            )
+        return key, result
 
-    logger.info("Humanized %d topics", len(results))
+    tasks = [
+        _humanize_with_semaphore(i, topic)
+        for i, topic in enumerate(topics_data)
+    ]
+    batch_results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    for i, item in enumerate(batch_results):
+        if isinstance(item, Exception):
+            logger.warning("Topic %d failed: %s", i + 1, item)
+            key = topics_data[i].get("key", str(topics_data[i].get("topic_id", i)))
+            results[key] = _fallback_humanize(
+                topics_data[i]["words"],
+                topics_data[i]["name"],
+                topics_data[i]["chunk_count"],
+            )
+        else:
+            key, result = item
+            results[key] = result
+
+    logger.info("Humanized %d topics (parallel, max_concurrent=%d)", len(results), max_concurrent)
     return results

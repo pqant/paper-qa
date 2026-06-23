@@ -16,8 +16,10 @@ No mock data. No hardcoded values.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -81,6 +83,10 @@ class EnrichedGap:
     # Real LLM assessment
     llm_assessment: dict[str, Any] | None = None
 
+    # Turkish translations (populated by pipeline Stage 8)
+    tr_title: str = ""
+    tr_description: str = ""
+
     # Evidence metadata
     evidence_sources: list[str] = field(default_factory=list)
 
@@ -115,15 +121,15 @@ class EnrichedReport:
 
 
 async def generate_enriched_report(
-    qdrant_url: str = "http://192.168.0.28:6333",
+    qdrant_url: str = "http://10.0.1.17:6333",
     qdrant_collection: str = "paperbridge_glm_v2",
-    embedding_url: str = "http://192.168.0.28:8082",
-    llm_api_base: str = "http://192.168.0.28:8005/v1",
-    llm_model: str = "qwen3.6-35b-a3b",
+    embedding_url: str = "http://10.0.1.17:8082",
+    llm_api_base: str = "http://10.0.1.17:8005/v1",
+    llm_model: str = "qwen/qwen3.6-35b-a3b",
     output_dir: str = "./data/gap_analysis",
     tantivy_index_dir: str = "./paper-qa/data/tantivy_index",
-    max_gaps: int = 30,
-    min_domain_relevance: float = 0.65,
+    max_gaps: int = 150,
+    min_domain_relevance: float = 0.55,
     progress_callback: ProgressCallback = None,
     run_id: str = "",
 ) -> EnrichedReport:
@@ -156,7 +162,7 @@ async def generate_enriched_report(
         run_id=run_id,
         status="running",
         started_at=datetime.now(timezone.utc).isoformat(),
-        total_stages=7,
+        total_stages=8,
     )
 
     async def _update_progress(
@@ -510,8 +516,60 @@ async def generate_enriched_report(
     logger.info("Stage 7 complete: %d main + %d cross-domain enriched",
                 len(enriched_gaps), len(cross_domain_gaps))
 
+    # ── Stage 8: Turkish translation of worthy gaps ──────────────────────
+    logger.info("═══ Stage 8/8: Turkish Translation of Worthy Gaps ═══")
+    await _update_progress(8, "Turkish Translation", "Translating worthy gaps to Turkish...")
+    stage_start = datetime.now(timezone.utc)
+
+    worthy_gaps = [
+        g for g in enriched_gaps
+        if g.llm_assessment and g.llm_assessment.get("paper_worthy") == "worthy"
+    ]
+    if worthy_gaps:
+        await _translate_worthy_gaps_to_tr(
+            worthy_gaps=worthy_gaps,
+            llm_api_base=llm_api_base,
+            llm_model=llm_model,
+        )
+
+    stages.append({
+        "name": "Turkish Translation",
+        "status": "complete",
+        "worthy_gaps_translated": len(worthy_gaps),
+        "duration_seconds": _elapsed(stage_start),
+    })
+    logger.info("Stage 8 complete: %d worthy gaps translated", len(worthy_gaps))
+
+    progress.completed_stages.append(stages[-1])
+
     # ── Assemble final report ────────────────────────────────────────────
     total_papers = _count_unique_papers(topic_result)
+
+    # Guard: Filter out gaps with zero supporting evidence — they have
+    # no verifiable foundation for a paper. A gap with 0 chunks means
+    # the evidence collector found nothing in the entire corpus.
+    before_main = len(enriched_gaps)
+    enriched_gaps = [
+        g for g in enriched_gaps
+        if g.supporting_chunks  # At least 1 chunk from Qdrant
+    ]
+    if before_main > len(enriched_gaps):
+        logger.warning(
+            "Filtered %d gaps with zero supporting evidence (%d remaining)",
+            before_main - len(enriched_gaps), len(enriched_gaps),
+        )
+
+    before_cross = len(cross_domain_gaps)
+    cross_domain_gaps = [
+        g for g in cross_domain_gaps if g.supporting_chunks
+    ]
+    if before_cross > len(cross_domain_gaps):
+        logger.warning(
+            "Filtered %d cross-domain gaps with zero evidence (%d remaining)",
+            before_cross - len(cross_domain_gaps), len(cross_domain_gaps),
+        )
+
+    # NOTE: worthy_count calculated AFTER filtering to ensure accuracy
     worthy_count = sum(
         1 for g in enriched_gaps
         if g.llm_assessment and g.llm_assessment.get("paper_worthy") == "worthy"
@@ -549,7 +607,7 @@ async def generate_enriched_report(
             "components": [
                 "bertopic", "domain_filter", "gap_language",
                 "openalex", "novelpy", "topic_humanizer",
-                "gap_evidence", "gap_assessment",
+                "gap_evidence", "gap_assessment", "gap_translation",
             ],
         },
     )
@@ -559,7 +617,7 @@ async def generate_enriched_report(
 
     progress.status = "completed"
     progress.completed_stages.append(stages[-1])
-    await _update_progress(7, "Complete", f"Done: {len(enriched_gaps)} gaps, {worthy_count} worthy")
+    await _update_progress(8, "Complete", f"Done: {len(enriched_gaps)} gaps, {worthy_count} worthy")
 
     logger.info("═══ Enriched report generation complete ═══")
     logger.info("  Main gaps: %d", len(enriched_gaps))
@@ -850,7 +908,7 @@ def _compute_priority(
         stat = 0.5
 
     credibility = {
-        "author_identified": 1.0,
+        "author_identified": 0.85,   # Reduced from 1.0 — author mentions alone don't guarantee a viable gap. Evidence still matters.
         "openalex_missing": 0.8,
         "novel_combination": 0.7,
         "sparse_topic": 0.6,
@@ -894,30 +952,46 @@ async def _enrich_candidates(
 
     embedding_model = _build_embedding_model(embedding_url)
 
-    # Load existing checkpoints
+    # Load existing checkpoints — but only if RESUME_MODE is enabled.
+    # By default, stale checkpoints from previous runs are cleared to
+    # prevent mixing old gap data with new candidates.
+    _resume = os.getenv("GAP_RESUME_MODE", "").lower() in ("1", "true", "yes")
     cached: dict[str, dict] = {}
     if checkpoint_dir:
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        for cp_file in checkpoint_dir.glob("gap_*.json"):
-            try:
-                with open(cp_file) as f:
-                    data = json.load(f)
-                cached[data["id"]] = data
-            except Exception as e:
-                logger.debug("Skipping corrupt checkpoint %s: %s", cp_file.name, e)
-        if cached:
-            logger.info("Loaded %d enriched gaps from checkpoint", len(cached))
+        if not _resume:
+            # Clean stale checkpoints from previous runs
+            for cp_file in checkpoint_dir.glob("gap_*.json"):
+                cp_file.unlink()
+            logger.info("Cleared stale checkpoints in %s", checkpoint_dir)
+        else:
+            for cp_file in checkpoint_dir.glob("gap_*.json"):
+                try:
+                    with open(cp_file) as f:
+                        data = json.load(f)
+                    cached[data["id"]] = data
+                except Exception as e:
+                    logger.debug("Skipping corrupt checkpoint %s: %s", cp_file.name, e)
+            if cached:
+                logger.info("Resuming with %d enriched gaps from checkpoint", len(cached))
 
     enriched: list[EnrichedGap] = []
 
-    for i, cand in enumerate(candidates):
+    # ── Parallel enrichment using asyncio.gather + Semaphore ──
+    # Each gap is enriched independently: evidence collection + LLM assessment.
+    # We use max_concurrent=4 to avoid overwhelming the LLM server.
+    max_concurrent_enrich = int(os.getenv("GAP_ENRICH_MAX_CONCURRENT", "4"))
+    enrich_semaphore = asyncio.Semaphore(max_concurrent_enrich)
+
+    async def _enrich_single_gap(i: int, cand: dict[str, Any]):
+        """Enrich a single gap candidate with evidence + LLM assessment."""
         gap_id = cand["id"]
 
         # Resume from checkpoint if available
         if gap_id in cached:
             logger.info("Skipping %s (loaded from checkpoint)", gap_id)
             d = cached[gap_id]
-            enriched.append(EnrichedGap(
+            return EnrichedGap(
                 id=d["id"],
                 gap_type=d["gap_type"],
                 title=d["title"],
@@ -935,111 +1009,216 @@ async def _enrich_candidates(
                 coverage_ratio=d.get("coverage_ratio", 0),
                 llm_assessment=d.get("llm_assessment"),
                 evidence_sources=d.get("evidence_sources", []),
-            ))
-            continue
-
-        logger.info(
-            "Enriching %s candidate %d/%d: %s",
-            category, i + 1, len(candidates), cand["title"][:60],
-        )
-
-        gap_candidate = GapCandidate(
-            id=gap_id,
-            gap_type=cand["gap_type"],
-            title=cand["title"],
-            description=cand["description"],
-            core_terms=cand["core_terms"],
-            chunk_count=cand["chunk_count"],
-            evidence_sources=cand["evidence_sources"],
-        )
-
-        try:
-            evidence = await collector.collect_evidence_for_gap(
-                gap=gap_candidate,
-                embedding_model=embedding_model,
-                max_chunks=50,
             )
 
-            supporting_chunks = [
-                {
-                    "text": ch.text,
-                    "pdf_name": ch.pdf_name,
-                    "pdf_hash": ch.pdf_hash,
-                    "page_num": ch.page_num,
-                    "relevance_score": round(ch.relevance_score, 3),
-                }
-                for ch in evidence.supporting_chunks[:10]
-            ]
+        async with enrich_semaphore:
+            logger.info(
+                "Enriching %s candidate %d/%d: %s",
+                category, i + 1, len(candidates), cand["title"][:60],
+            )
 
-            yearly_dist = {str(k): v for k, v in evidence.yearly_distribution.items()}
-            unique_papers = evidence.unique_papers
-            coverage_ratio = evidence.coverage_ratio
-            top_papers = evidence.top_relevant_papers[:10]
+            gap_candidate = GapCandidate(
+                id=gap_id,
+                gap_type=cand["gap_type"],
+                title=cand["title"],
+                description=cand["description"],
+                core_terms=cand["core_terms"],
+                chunk_count=cand["chunk_count"],
+                evidence_sources=cand["evidence_sources"],
+            )
 
-        except Exception as e:
-            logger.warning("Evidence collection failed for %s: %s", gap_id, e)
-            supporting_chunks = []
-            yearly_dist = {}
-            unique_papers = 0
-            coverage_ratio = 0.0
-            top_papers = []
-            evidence = None
-
-        llm_assessment_dict: dict[str, Any] | None = None
-        if evidence is not None:
+            # Step 1: Collect evidence from Qdrant
             try:
-                assessment = await assess_gap_worthiness(
+                evidence = await collector.collect_evidence_for_gap(
                     gap=gap_candidate,
-                    evidence=evidence,
-                    llm_api_base=llm_api_base,
-                    llm_model=llm_model if "/" in llm_model else f"openai/{llm_model}",
+                    embedding_model=embedding_model,
+                    max_chunks=50,
                 )
-                llm_assessment_dict = {
-                    "paper_worthy": assessment.paper_worthy,
-                    "confidence": assessment.confidence,
-                    "recommended_paper_type": assessment.recommended_paper_type,
-                    "reasoning": assessment.reasoning,
-                    "concerns": assessment.concerns,
-                    "suggested_focus": assessment.suggested_focus,
-                    "gap_explanation": assessment.gap_explanation,
-                    "evidence_verified": assessment.evidence_verified,
-                    "verification_notes": assessment.verification_notes,
-                }
+                supporting_chunks = [
+                    {
+                        "text": ch.text,
+                        "pdf_name": ch.pdf_name,
+                        "pdf_hash": ch.pdf_hash,
+                        "page_num": ch.page_num,
+                        "relevance_score": round(ch.relevance_score, 3),
+                    }
+                    for ch in evidence.supporting_chunks[:10]
+                ]
+                yearly_dist = {str(k): v for k, v in evidence.yearly_distribution.items()}
+                unique_papers = evidence.unique_papers
+                coverage_ratio = evidence.coverage_ratio
+                top_papers = evidence.top_relevant_papers[:10]
             except Exception as e:
-                logger.warning("LLM assessment failed for %s: %s", gap_id, e)
+                logger.warning("Evidence collection failed for %s: %s", gap_id, e)
+                supporting_chunks = []
+                yearly_dist = {}
+                unique_papers = 0
+                coverage_ratio = 0.0
+                top_papers = []
+                evidence = None
 
-        enriched_gap = EnrichedGap(
-            id=gap_id,
-            gap_type=cand["gap_type"],
-            title=cand["title"],
-            description=cand["description"],
-            domain_category=cand["domain_category"],
-            core_terms=cand["core_terms"],
-            chunk_count=cand["chunk_count"],
-            unique_papers=unique_papers,
-            statistical_score=cand["statistical_score"],
-            domain_relevance_score=cand["domain_relevance_score"],
-            priority_score=cand["priority_score"],
-            supporting_chunks=supporting_chunks,
-            yearly_distribution=yearly_dist,
-            top_relevant_papers=top_papers,
-            coverage_ratio=coverage_ratio,
-            llm_assessment=llm_assessment_dict,
-            evidence_sources=cand["evidence_sources"],
-        )
+            # Step 2: LLM worthiness assessment
+            llm_assessment_dict: dict[str, Any] | None = None
+            if evidence is not None:
+                try:
+                    assessment = await assess_gap_worthiness(
+                        gap=gap_candidate,
+                        evidence=evidence,
+                        llm_api_base=llm_api_base,
+                        llm_model=llm_model if "/" in llm_model else f"openai/{llm_model}",
+                    )
+                    llm_assessment_dict = {
+                        "paper_worthy": assessment.paper_worthy,
+                        "confidence": assessment.confidence,
+                        "recommended_paper_type": assessment.recommended_paper_type,
+                        "reasoning": assessment.reasoning,
+                        "concerns": assessment.concerns,
+                        "suggested_focus": assessment.suggested_focus,
+                        "gap_explanation": assessment.gap_explanation,
+                        "evidence_verified": assessment.evidence_verified,
+                        "verification_notes": assessment.verification_notes,
+                    }
+                except Exception as e:
+                    logger.warning("LLM assessment failed for %s: %s", gap_id, e)
+
+            return EnrichedGap(
+                id=gap_id,
+                gap_type=cand["gap_type"],
+                title=cand["title"],
+                description=cand["description"],
+                domain_category=cand["domain_category"],
+                core_terms=cand["core_terms"],
+                chunk_count=cand["chunk_count"],
+                unique_papers=unique_papers,
+                statistical_score=cand["statistical_score"],
+                domain_relevance_score=cand["domain_relevance_score"],
+                priority_score=cand["priority_score"],
+                supporting_chunks=supporting_chunks,
+                yearly_distribution=yearly_dist,
+                top_relevant_papers=top_papers,
+                coverage_ratio=coverage_ratio,
+                llm_assessment=llm_assessment_dict,
+                evidence_sources=cand["evidence_sources"],
+            )
+
+    tasks = [
+        _enrich_single_gap(i, cand)
+        for i, cand in enumerate(candidates)
+    ]
+    enrich_results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    for i, result in enumerate(enrich_results):
+        if isinstance(result, Exception):
+            logger.warning("Enrichment failed for candidate %d (%s): %s",
+                           i + 1, candidates[i].get("id", "?"), result)
+            continue
+        enriched_gap = result
         enriched.append(enriched_gap)
 
         # Save checkpoint per gap
-        if checkpoint_dir:
+        if checkpoint_dir and enriched_gap.id not in cached:
             try:
                 cp_data = asdict(enriched_gap)
-                with open(checkpoint_dir / f"{gap_id}.json", "w") as f:
+                with open(checkpoint_dir / f"{enriched_gap.id}.json", "w") as f:
                     json.dump(cp_data, f, ensure_ascii=False)
             except Exception as e:
-                logger.warning("Checkpoint save failed for %s: %s", gap_id, e)
+                logger.warning("Checkpoint save failed for %s: %s", enriched_gap.id, e)
 
     await collector.close()
     return enriched
+
+
+# ── Turkish translation ──────────────────────────────────────────────────────
+
+
+async def _translate_worthy_gaps_to_tr(
+    worthy_gaps: list[EnrichedGap],
+    llm_api_base: str,
+    llm_model: str,
+) -> None:
+    """Translate worthy gap content to Turkish via LLM, storing in tr_* fields.
+
+    Idempotent: skips gaps that already have tr_title set.
+    Modifies gaps in place.
+    """
+    import httpx
+
+    llm_model_clean = llm_model.split("/")[-1] if "/" in llm_model else llm_model
+    api_url = f"{llm_api_base.rstrip('/')}/chat/completions"
+
+    to_translate = [g for g in worthy_gaps if not g.tr_title]
+    if not to_translate:
+        logger.info("All %d worthy gaps already translated, skipping", len(worthy_gaps))
+        return
+
+    logger.info("Translating %d worthy gaps to Turkish", len(to_translate))
+
+    for i, gap in enumerate(to_translate):
+        la = gap.llm_assessment or {}
+        concerns_list = la.get("concerns", []) or []
+        verification_notes = la.get("verification_notes", "") or ""
+
+        payload = {
+            "title": gap.title,
+            "description": gap.description,
+            "gap_explanation": la.get("gap_explanation") or "",
+            "reasoning": la.get("reasoning") or "",
+            "suggested_focus": la.get("suggested_focus") or "",
+            "concerns": "\n".join(f"- {c}" for c in concerns_list[:5]) if concerns_list else "",
+            "verification_notes": verification_notes[:500] if verification_notes else "",
+        }
+
+        system_prompt = (
+            "You are an expert translator from English to Turkish. "
+            "You will receive a JSON object. Translate ALL string values to Turkish "
+            "while keeping the JSON structure EXACTLY the same. "
+            "For 'concerns', preserve the bullet list format with '- ' prefixes. "
+            "Output ONLY valid JSON, no markdown, no explanation."
+        )
+
+        try:
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                resp = await client.post(
+                    api_url,
+                    json={
+                        "model": llm_model_clean,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": json.dumps(payload)},
+                        ],
+                        "max_tokens": 4000,
+                        "temperature": 0,
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+
+            # Strip markdown code fences
+            content = content.replace("```json", "").replace("```", "").strip()
+            tr = json.loads(content)
+
+            gap.tr_title = tr.get("title") or gap.title
+            gap.tr_description = tr.get("description") or gap.description
+            if gap.llm_assessment:
+                gap.llm_assessment["tr_gap_explanation"] = tr.get("gap_explanation") or gap.llm_assessment.get("gap_explanation", "")
+                gap.llm_assessment["tr_reasoning"] = tr.get("reasoning") or gap.llm_assessment.get("reasoning", "")
+                gap.llm_assessment["tr_suggested_focus"] = tr.get("suggested_focus") or gap.llm_assessment.get("suggested_focus", "")
+                # Parse translated concerns back into array
+                tr_concerns_text = tr.get("concerns", "") or ""
+                if tr_concerns_text.strip():
+                    gap.llm_assessment["tr_concerns"] = [
+                        c.strip().lstrip("- ").strip()
+                        for c in tr_concerns_text.split("\n")
+                        if c.strip()
+                    ]
+                gap.llm_assessment["tr_verification_notes"] = tr.get("verification_notes") or gap.llm_assessment.get("verification_notes", "")
+
+            logger.info("  [%d/%d] %s translated OK", i + 1, len(to_translate), gap.id)
+        except Exception as e:
+            logger.warning("  [%d/%d] %s translation failed: %s", i + 1, len(to_translate), gap.id, e)
+
+    logger.info("Turkish translation complete: %d/%d gaps done", len(to_translate), len(worthy_gaps))
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -1097,7 +1276,7 @@ def _elapsed(start: datetime) -> float:
 
 
 def _save_report(report: EnrichedReport, output_dir: Path) -> None:
-    """Save report as JSON and markdown."""
+    """Save report as JSON and markdown, versioned."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # JSON
@@ -1110,15 +1289,31 @@ def _save_report(report: EnrichedReport, output_dir: Path) -> None:
         "cross_domain_opportunities": [asdict(g) for g in report.cross_domain_opportunities],
         "metadata": report.metadata,
     }
-    with open(output_dir / "report.json", "w") as f:
+
+    # Versioned filename: report_v20260622_1430.json
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M")
+    versioned_name = f"report_v{timestamp}.json"
+    versioned_path = output_dir / versioned_name
+    with open(versioned_path, "w") as f:
         json.dump(report_dict, f, indent=2, ensure_ascii=False)
 
-    # Markdown
-    md = _generate_markdown(report)
-    with open(output_dir / "report.md", "w") as f:
-        f.write(md)
+    # Symlink report.json -> latest version
+    latest_link = output_dir / "report.json"
+    if latest_link.is_symlink() or latest_link.exists():
+        latest_link.unlink()
+    latest_link.symlink_to(versioned_name)
 
-    logger.info("Saved enriched report to %s", output_dir)
+    # Markdown (also versioned)
+    md = _generate_markdown(report)
+    md_versioned_name = f"report_v{timestamp}.md"
+    with open(output_dir / md_versioned_name, "w") as f:
+        f.write(md)
+    md_link = output_dir / "report.md"
+    if md_link.is_symlink() or md_link.exists():
+        md_link.unlink()
+    md_link.symlink_to(md_versioned_name)
+
+    logger.info("Saved versioned report: %s (symlinked to report.json)", versioned_path)
 
 
 def _generate_markdown(report: EnrichedReport) -> str:
