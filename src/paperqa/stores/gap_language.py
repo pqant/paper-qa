@@ -179,7 +179,7 @@ async def cluster_gap_chunks(
     try:
         topic_model = BERTopic(
             verbose=False,
-            min_cluster_size=5,        # Smaller clusters for gap-language (only ~20-50 chunks)
+            min_topic_size=5,          # Smaller clusters for gap-language (only ~20-50 chunks)
         )
         topics, _ = topic_model.fit_transform(texts)
 

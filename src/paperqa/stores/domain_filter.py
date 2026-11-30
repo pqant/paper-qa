@@ -122,6 +122,12 @@ class EmbeddingDomainFilter:
 
     async def _embed_batch(self, texts: list[str]) -> list[list[float]]:
         """Embed a batch of texts via the OpenAI-compatible embeddings API."""
+        try:
+            from api.activity import touch_embedding as _touch_embedding
+
+            _touch_embedding()
+        except Exception:
+            pass
         async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.post(
                 f"{self._api_base}/embeddings",

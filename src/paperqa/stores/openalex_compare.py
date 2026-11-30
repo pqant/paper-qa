@@ -11,11 +11,15 @@ import json
 import logging
 from pathlib import Path
 
+import httpx
+
 from paperqa.stores.gap_analysis import OpenAlexResult, TopicResult
 
 logger = logging.getLogger(__name__)
 
 import os
+
+_OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY", "")
 
 _DEFAULT_SEARCH_TERMS = [
     "bin packing",
@@ -45,31 +49,173 @@ def get_domain_search_terms() -> list[str]:
     return _DEFAULT_SEARCH_TERMS
 
 
+_OPENALEX_BUDGET_EXHAUSTED = False  # Global flag — once budget is gone, stop trying
+
+# Cache: persist OpenAlex results to avoid re-fetching every run
+_OPENALEX_CACHE_DIR = Path(__file__).resolve().parents[4] / "data" / "openalex_cache"
+_OPENALEX_CACHE_FILE = _OPENALEX_CACHE_DIR / "topics.json"
+_OPENALEX_CACHE_TTL_HOURS = 72  # Expire after 3 days
+
+
+def _load_openalex_cache() -> list[dict] | None:
+    """Load cached OpenAlex topics if within TTL."""
+    import time
+    cache_meta = _OPENALEX_CACHE_DIR / "meta.json"
+
+    if not _OPENALEX_CACHE_FILE.exists() or not cache_meta.exists():
+        return None
+
+    try:
+        with open(cache_meta) as f:
+            meta = json.load(f)
+        age_seconds = time.time() - meta.get("fetched_at", 0)
+        max_age = _OPENALEX_CACHE_TTL_HOURS * 3600
+
+        if age_seconds > max_age:
+            logger.info(
+                "OpenAlex cache expired (%.1fh old, TTL %dh) — will refetch",
+                age_seconds / 3600,
+                _OPENALEX_CACHE_TTL_HOURS,
+            )
+            return None
+
+        with open(_OPENALEX_CACHE_FILE) as f:
+            topics = json.load(f)
+        logger.info(
+            "OpenAlex cache hit: %d topics (%.1fh old)",
+            len(topics),
+            age_seconds / 3600,
+        )
+        return topics
+    except Exception as e:
+        logger.warning("OpenAlex cache read failed: %s — will refetch", e)
+        return None
+
+
+def _save_openalex_cache(topics: list[dict]) -> None:
+    """Persist OpenAlex topics to cache."""
+    import time
+    _OPENALEX_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+    with open(_OPENALEX_CACHE_FILE, "w") as f:
+        json.dump(topics, f, indent=2)
+
+    with open(_OPENALEX_CACHE_DIR / "meta.json", "w") as f:
+        json.dump({"fetched_at": time.time(), "count": len(topics)}, f, indent=2)
+
+    logger.info("OpenAlex cache saved: %d topics (TTL %dh)", len(topics), _OPENALEX_CACHE_TTL_HOURS)
+
+
+async def _openalex_get(client: httpx.AsyncClient, url: str, params: dict, label: str) -> dict | None:
+    """Make an OpenAlex request with proper rate limiting.
+
+    OpenAlex free tier is slow + behind Cloudflare → lots of 504s.
+    Strategy: increasing backoff (15s, 30s, 45s, 60s, 90s, 120s, 150s, 180s) with up to 8 attempts.
+    On 429: check if budget exhausted → if so, stop ALL OpenAlex calls.
+    On 503/504: exponential backoff.
+    """
+    global _OPENALEX_BUDGET_EXHAUSTED
+
+    if _OPENALEX_BUDGET_EXHAUSTED:
+        return None
+
+    # Add API key if configured
+    if _OPENALEX_API_KEY:
+        params = {**params, "api_key": _OPENALEX_API_KEY}
+
+    # Wait times: 15, 30, 45, 60, 90, 120, 150, 180
+    _WAIT = [15, 30, 45, 60, 90, 120, 150, 180]
+    for attempt in range(len(_WAIT)):
+        try:
+            resp = await client.get(url, params=params)
+            resp.raise_for_status()
+            return resp.json()
+        except httpx.HTTPStatusError as e:
+            status = e.response.status_code
+
+            if status == 429:
+                try:
+                    body = e.response.json()
+                except Exception:
+                    body = {}
+
+                if body.get("error") == "Rate limit exceeded" or body.get("dailyRemainingUsd", 0) == 0:
+                    _OPENALEX_BUDGET_EXHAUSTED = True
+                    logger.warning(
+                        "OpenAlex daily budget exhausted for '%s' — skipping all remaining "
+                        "OpenAlex requests today. Resets at midnight UTC."
+                    )
+                    return None
+
+                wait = 10 * (attempt + 1)
+                logger.warning("OpenAlex 429 on '%s' (attempt %d/%d), waiting %ds", label, attempt + 1, len(_WAIT), wait)
+                await asyncio.sleep(wait)
+                continue
+
+            elif status in (503, 504):
+                wait = _WAIT[attempt]
+                logger.warning("OpenAlex %d on '%s' (attempt %d/%d), waiting %ds", status, label, attempt + 1, len(_WAIT), wait)
+                await asyncio.sleep(wait)
+                continue
+            else:
+                logger.warning("OpenAlex '%s' failed: HTTP %d", label, status)
+                return None
+        except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.ReadError) as e:
+            if attempt < 4:
+                wait = _WAIT[attempt]
+                logger.warning("OpenAlex timeout on '%s' (%s, attempt %d/%d), waiting %ds", label, type(e).__name__, attempt + 1, len(_WAIT), wait)
+                await asyncio.sleep(wait)
+                continue
+    logger.warning("OpenAlex '%s' failed after %d attempts, giving up", label, len(_WAIT))
+    return None
+
+
 async def fetch_openalex_topics() -> list[dict]:
     """Query OpenAlex API for topics related to our domain.
 
     Uses /works to find related topics, then /topics/{id} for works_count.
     Returns list of {id, display_name, works_count}.
+    Rate-limited: 5s between requests (OpenAlex: ~16 req/min).
+
+    Caches results for 72 hours to avoid re-fetching every run.
     """
     import httpx
 
+    # Check cache first
+    cached = _load_openalex_cache()
+    if cached is not None:
+        print(f"[OpenAlex] Using cached topics: {len(cached)} topics", flush=True)
+        return cached
+
+    print(f"[OpenAlex] Cache miss/expired. Starting fresh fetch for {len(get_domain_search_terms())} search terms", flush=True)
+
     # Step 1: Collect unique topic IDs from work searches
     topic_info: dict[str, dict] = {}  # id → {display_name, ...}
+    search_terms = get_domain_search_terms()
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        for term in get_domain_search_terms():
-            try:
-                url = "https://api.openalex.org/works"
-                params = {
-                    "search": term,
-                    "per_page": 200,
-                    "sort": "cited_by_count:desc",
-                    "select": "id,primary_topic",
-                }
-                resp = await client.get(url, params=params)
-                resp.raise_for_status()
-                data = resp.json()
+    logger.info("OpenAlex: starting fetch for %d search terms", len(search_terms))
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        for idx, term in enumerate(search_terms):
+            print(f"[OpenAlex] Searching term {idx+1}/{len(search_terms)}: '{term}'", flush=True)
+            logger.info("OpenAlex: searching term %d/%d '%s'", idx + 1, len(search_terms), term)
+            url = "https://api.openalex.org/works"
+            base_params = {
+                "search": term,
+                "sort": "cited_by_count:desc",
+                "select": "id,primary_topic",
+            }
 
+            data = None
+            # Tier 1: per_page=100 (8 attempts), Tier 2: 50 (8 attempts), Tier 3: 25 (8 attempts)
+            for pp in [100, 50, 25]:
+                print(f"[OpenAlex] '{term}' trying per_page={pp}...", flush=True)
+                params = {**base_params, "per_page": pp}
+                data = await _openalex_get(client, url, params, term)
+                if data is not None:
+                    break
+                logger.warning("OpenAlex '%s' failed with per_page=%d, trying smaller...", term, pp)
+
+            if data:
                 for work in data.get("results", []):
                     primary_topic = work.get("primary_topic")
                     if primary_topic:
@@ -78,47 +224,36 @@ async def fetch_openalex_topics() -> list[dict]:
                             topic_info[tid] = {
                                 "id": tid,
                                 "display_name": primary_topic["display_name"],
+                                "mention_count": 0,
                             }
+                        topic_info[tid]["mention_count"] += 1
 
+                print(f"[OpenAlex] '{term}': {len(data.get('results', []))} works, {len(topic_info)} unique topics", flush=True)
                 logger.info("OpenAlex '%s': %d works, %d unique topics so far",
                             term, len(data.get("results", [])), len(topic_info))
+            else:
+                print(f"[OpenAlex] '{term}': FAILED (no data)", flush=True)
 
-            except Exception as e:
-                logger.warning("OpenAlex query '%s' failed: %s", term, e)
+            # Rate limit: 30s between requests to avoid Cloudflare 504
+            if idx < len(search_terms) - 1:
+                await asyncio.sleep(30)
 
-        # Step 2: Fetch works_count for each topic concurrently (limited)
-        topics_list: list[dict] = []
-        topic_ids = list(topic_info.keys())
-        semaphore = asyncio.Semaphore(10)  # max 10 concurrent requests
+        # Step 2: Convert topic_info to topics_list with mention_count
+        # No API calls needed — mention_count is free (tracked in Step 1)
+        # mention_count = how many search results had this topic as primary_topic
+        # Higher mention_count → topic is more central to our domain
+        print(f"[OpenAlex] Converting {len(topic_info)} topics with mention_count", flush=True)
+        logger.info("OpenAlex: Step 2 — converting %d topics (no API calls)", len(topic_info))
 
-        async def fetch_topic(tid: str) -> dict:
-            async with semaphore:
-                try:
-                    resp = await client.get(
-                        f"https://api.openalex.org/topics/{tid}",
-                        params={"select": "id,display_name,works_count"},
-                    )
-                    resp.raise_for_status()
-                    topic = resp.json()
-                    info = topic_info.get(tid, {})
-                    return {
-                        "id": topic["id"],
-                        "display_name": topic.get("display_name", info.get("display_name", "")),
-                        "works_count": topic.get("works_count", 0),
-                    }
-                except Exception as e:
-                    logger.warning("OpenAlex topic %s fetch failed: %s", tid, e)
-                    info = topic_info[tid].copy()
-                    info["works_count"] = 0
-                    return info
+        topics_list = [{**info, "works_count": info["mention_count"]} for info in topic_info.values()]
+        print(f"[OpenAlex] Step 2 complete: {len(topics_list)} topics", flush=True)
 
-        # Fetch all topics concurrently (with semaphore limiting)
-        results = await asyncio.gather(
-            *(fetch_topic(tid) for tid in topic_ids),
-        )
-        topics_list = list(results)
-
+    print(f"[OpenAlex] Done! Fetched {len(topics_list)} topics", flush=True)
     logger.info("Fetched %d OpenAlex topics with works_count", len(topics_list))
+
+    # Save to cache
+    _save_openalex_cache(topics_list)
+
     return topics_list
 
 
@@ -214,20 +349,20 @@ async def compute_coverage_embedding(
         best_bertopic_id = bertopic_ids[best_idx]
 
         our_count = topic_counts.get(best_bertopic_id, 0) if best_sim >= similarity_threshold else 0
-        global_count = topic.get("works_count", 1)
-        ratio = our_count / max(global_count, 1)
+        mention_count = topic.get("mention_count", 1)
+        global_count = mention_count  # Backward compat: global_count = mention_count
+        # coverage_ratio: how many chunks per mention in OpenAlex
+        # Higher = better coverage. 0 = missing gap.
+        ratio = our_count / max(mention_count, 1)
 
-        # NOTE: our_count = chunks in best-matching BERTopic cluster.
-        # global_count = OpenAlex works (papers). These are incomparable units.
-        # The ratio is misleading (25 chunks / 50000 works = 0.0005 always).
-        # Use binary coverage instead: 1 if we have any chunks, 0 if none.
         has_coverage = our_count > 0
 
         entry = {
             "topic_name": topic["display_name"],
             "our_count": our_count,
-            "global_count": global_count,
-            "ratio": round(ratio, 4),
+            "global_count": global_count,  # = mention_count (0-2400 range)
+            "mention_count": mention_count,
+            "ratio": round(ratio, 4),  # coverage_ratio (chunks per mention)
             "has_coverage": has_coverage,
             "best_match_similarity": round(best_sim, 4),
             "best_match_topic": " ".join(topic_result.topics.get(best_bertopic_id, [])[:5]),
@@ -239,12 +374,14 @@ async def compute_coverage_embedding(
                 "topic_name": topic["display_name"],
                 "our_count": 0,
                 "global_count": global_count,
+                "mention_count": mention_count,
                 "ratio": 0.0,
                 "has_coverage": False,
                 "best_match_similarity": round(best_sim, 4),
             })
 
-    missing_topics.sort(key=lambda x: -x.get("best_match_similarity", 0))
+    # Sort by mention_count (domain relevance) — high mention + no coverage = important gap
+    missing_topics.sort(key=lambda x: (-x.get("mention_count", 0), -x.get("best_match_similarity", 0)))
     our_coverage.sort(key=lambda x: x["best_match_similarity"])
 
     logger.info("Embedding coverage: %d/%d OpenAlex topics are missing (threshold=%.2f)",
@@ -259,7 +396,9 @@ async def run_openalex(
     embedding_model: str | None = None,
 ) -> OpenAlexResult:
     """Run OpenAlex comparison: fetch topics → embedding coverage → save."""
+    print("[OpenAlex] run_openalex() called, starting fetch_openalex_topics...", flush=True)
     global_topics = await fetch_openalex_topics()
+    print(f"[OpenAlex] fetch complete, got {len(global_topics)} topics. Computing coverage...", flush=True)
 
     our_coverage, missing_topics = await compute_coverage_embedding(
         global_topics,

@@ -28,6 +28,24 @@ from typing import Any, Callable, Awaitable
 logger = logging.getLogger(__name__)
 
 
+def _clean_error(exc: Exception) -> str:
+    """Sanitize error messages for logs — never expose raw connection details."""
+    msg = str(exc)
+    name = type(exc).__name__
+    if "connect" in msg.lower() or "connect" in name.lower():
+        return f"{name}: server unreachable"
+    elif "timeout" in msg.lower() or "timeout" in name.lower():
+        return f"{name}: server timed out"
+    return f"{name}: {msg}"
+
+
+def _plog(msg: str) -> None:
+    """Print pipeline logs with flush=True so they always appear in terminal logs.
+    logger.info() is unreliable — default logging level is WARNING, so INFO logs are hidden.
+    """
+    print(f"[Pipeline] {msg}", flush=True)
+
+
 # ── Progress tracking ────────────────────────────────────────────────────────
 
 
@@ -45,12 +63,27 @@ class PipelineProgress:
     updated_at: str = ""
     completed_stages: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
+    # Intra-stage progress (set by long-running stage loops for ETA display)
+    items_done: int | None = None
+    items_total: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 ProgressCallback = Callable[[PipelineProgress], Awaitable[None]] | None
+
+# Liveness counters (PaperBridge API process integration). When paper-qa is
+# used standalone (no api package on sys.path), these degrade to no-ops.
+try:  # pragma: no cover
+    from api.activity import touch_embedding as _touch_embedding
+    from api.activity import touch_llm as _touch_llm
+except Exception:  # standalone package use
+    def _touch_embedding() -> None:
+        return None
+
+    def _touch_llm() -> None:
+        return None
 
 
 # ── Output dataclasses ───────────────────────────────────────────────────────
@@ -132,6 +165,8 @@ async def generate_enriched_report(
     min_domain_relevance: float = 0.55,
     progress_callback: ProgressCallback = None,
     run_id: str = "",
+    test_mode: bool = False,
+    llm_router: Any = None,
 ) -> EnrichedReport:
     """Run full enriched report pipeline.
 
@@ -149,6 +184,7 @@ async def generate_enriched_report(
         min_domain_relevance: Minimum domain score to be "relevant".
         progress_callback: Async callback invoked at each stage transition.
         run_id: Unique identifier for this pipeline run.
+        test_mode: If True, process only 10-30 random gaps to save time.
 
     Returns:
         EnrichedReport with all real data.
@@ -158,19 +194,23 @@ async def generate_enriched_report(
     if not run_id:
         run_id = str(_uuid.uuid4())[:8]
 
+    pipeline_start = datetime.now(timezone.utc)
     progress = PipelineProgress(
         run_id=run_id,
         status="running",
-        started_at=datetime.now(timezone.utc).isoformat(),
+        started_at=pipeline_start.isoformat(),
         total_stages=8,
     )
 
     async def _update_progress(
         stage: int, name: str, detail: str = "",
+        items_done: int | None = None, items_total: int | None = None,
     ) -> None:
         progress.current_stage = stage
         progress.stage_name = name
         progress.stage_detail = detail
+        progress.items_done = items_done
+        progress.items_total = items_total
         progress.updated_at = datetime.now(timezone.utc).isoformat()
         if progress_callback:
             try:
@@ -183,7 +223,7 @@ async def generate_enriched_report(
     output_path.mkdir(parents=True, exist_ok=True)
 
     # ── Stage 1: Domain filtering + BERTopic ────────────────────────────
-    logger.info("═══ Stage 1/7: Domain filtering + BERTopic clustering ═══")
+    _plog("▶ STARTING Stage 1: Domain filtering + BERTopic clustering")
     await _update_progress(1, "Domain Filtering + BERTopic", "Scrolling Qdrant and clustering chunks...")
     stage_start = datetime.now(timezone.utc)
 
@@ -216,13 +256,7 @@ async def generate_enriched_report(
         "scroll_cap_limit": getattr(filter_stats, "scroll_cap_limit", None),
         "duration_seconds": _elapsed(stage_start),
     })
-    logger.info(
-        "Stage 1 complete: %d/%d chunks passed filter → %d topics, %d sparse",
-        filter_stats.total_passed if filter_stats else 0,
-        filter_stats.total_scrolled if filter_stats else 0,
-        len(topic_result.topics),
-        len(topic_result.sparse_topics),
-    )
+    _plog(f"✓ Stage 1 DONE: {filter_stats.total_passed if filter_stats else 0}/{filter_stats.total_scrolled if filter_stats else 0} chunks passed filter → {len(topic_result.topics)} topics, {len(topic_result.sparse_topics)} sparse")
 
     # Compute real per-topic average domain scores from chunk-level data
     from collections import defaultdict as _defaultdict
@@ -241,17 +275,12 @@ async def generate_enriched_report(
             )
         else:
             domain_scores[tid] = 0.5
-    logger.info(
-        "Per-topic domain scores: min=%.3f, max=%.3f, mean=%.3f",
-        min(domain_scores.values()) if domain_scores else 0,
-        max(domain_scores.values()) if domain_scores else 0,
-        sum(domain_scores.values()) / max(len(domain_scores), 1),
-    )
+    _plog(f"Per-topic domain scores: min={min(domain_scores.values()) if domain_scores else 0:.3f}, max={max(domain_scores.values()) if domain_scores else 0:.3f}, mean={sum(domain_scores.values()) / max(len(domain_scores), 1):.3f}")
 
     progress.completed_stages.append(stages[-1])
 
     # ── Stage 2: Gap-Language extraction ─────────────────────────────────
-    logger.info("═══ Stage 2/7: Gap-language extraction ═══")
+    _plog("▶ STARTING Stage 2: Gap-language extraction (Tantivy keyword search + BERTopic clustering)")
     await _update_progress(2, "Gap-Language Extraction", "Searching for author-identified gaps via Tantivy + Qdrant...")
     stage_start = datetime.now(timezone.utc)
 
@@ -265,19 +294,23 @@ async def generate_enriched_report(
         qdrant_collection=qdrant_collection,
     )
 
+    stage_duration = _elapsed(stage_start)
     stages.append({
         "name": "Gap-Language Extraction",
         "status": "complete",
         "gap_chunks": len(gap_lang_result.gap_chunks),
         "gap_categories": len(gap_lang_result.gap_categories),
-        "duration_seconds": _elapsed(stage_start),
+        "duration_seconds": stage_duration,
     })
-    logger.info("Stage 2 complete: %d gap chunks", len(gap_lang_result.gap_chunks))
+    _plog(
+        f"✓ Stage 2 DONE: {len(gap_lang_result.gap_chunks)} gap chunks, "
+        f"{len(gap_lang_result.gap_categories)} categories ({stage_duration:.1f}s)"
+    )
 
     progress.completed_stages.append(stages[-1])
 
     # ── Stage 3: OpenAlex comparison ─────────────────────────────────────
-    logger.info("═══ Stage 3/7: OpenAlex taxonomy comparison ═══")
+    _plog("▶ STARTING Stage 3: OpenAlex comparison (12 search terms → topic matching → embedding coverage)")
     await _update_progress(3, "OpenAlex Comparison", "Fetching global taxonomy and computing embedding coverage...")
     stage_start = datetime.now(timezone.utc)
 
@@ -289,30 +322,34 @@ async def generate_enriched_report(
         embedding_api_base=f"{embedding_url}/v1",
     )
 
+    stage_duration = _elapsed(stage_start)
     stages.append({
         "name": "OpenAlex Comparison",
         "status": "complete",
         "global_topics": len(openalex_result.global_topics),
         "missing_topics": len(openalex_result.missing_topics),
-        "duration_seconds": _elapsed(stage_start),
+        "duration_seconds": stage_duration,
     })
-    logger.info("Stage 3 complete: %d missing topics (embedding-based)", len(openalex_result.missing_topics))
+    _plog(
+        f"✓ Stage 3 DONE: {len(openalex_result.global_topics)} global topics, "
+        f"{len(openalex_result.missing_topics)} missing from our corpus ({stage_duration:.1f}s)"
+    )
 
     openalex_domain_scores: dict[str, float] = {}
     if openalex_result.missing_topics:
+        _plog(f"Scoring domain relevance for {len(openalex_result.missing_topics)} missing topics...")
         oa_names = [t.get("topic_name", "") for t in openalex_result.missing_topics]
         oa_vecs = await domain_filter._embed_batch(oa_names)
         oa_scores = domain_filter.score_embeddings_batch(oa_vecs)
         for name, sc in zip(oa_names, oa_scores):
             openalex_domain_scores[name] = float(sc)
         relevant_oa = sum(1 for s in oa_scores if float(s) >= domain_filter.adjacent_threshold)
-        logger.info("OpenAlex domain filter: %d/%d missing topics are domain-relevant (threshold=%.2f)",
-                     relevant_oa, len(oa_names), domain_filter.adjacent_threshold)
+        _plog(f"OpenAlex domain filter: {relevant_oa}/{len(oa_names)} missing topics are domain-relevant (threshold={domain_filter.adjacent_threshold:.2f})")
 
     progress.completed_stages.append(stages[-1])
 
     # ── Stage 4: Novelpy scoring ─────────────────────────────────────────
-    logger.info("═══ Stage 4/7: Novelpy novelty scoring ═══")
+    _plog("▶ STARTING Stage 4: Novelpy novelty scoring (concept co-occurrence + PMI)")
     await _update_progress(4, "Novelpy Scoring", "Computing novel concept combinations (PMI)...")
     stage_start = datetime.now(timezone.utc)
 
@@ -323,18 +360,24 @@ async def generate_enriched_report(
         output_dir=str(output_path / "novelpy"),
     )
 
+    stage_duration = _elapsed(stage_start)
     stages.append({
         "name": "Novelpy Scoring",
         "status": "complete",
         "concepts": len(novelpy_result.concepts),
         "novel_pairs": len(novelpy_result.novel_pairs),
-        "duration_seconds": _elapsed(stage_start),
+        "duration_seconds": stage_duration,
     })
-    logger.info("Stage 4 complete: %d novel pairs", len(novelpy_result.novel_pairs))
+    logger.info(
+        "✓ Stage 4 DONE: %d concepts extracted, %d novel concept pairs found (%.1fs)",
+        len(novelpy_result.concepts),
+        len(novelpy_result.novel_pairs),
+        stage_duration,
+    )
     progress.completed_stages.append(stages[-1])
 
     # ── Stage 5: Build gap candidates ────────────────────────────────────
-    logger.info("═══ Stage 5/7: Build gap candidates ═══")
+    _plog("▶ STARTING Stage 5: Build gap candidates (merge 4 sources → rank → select)")
     await _update_progress(5, "Building Gap Candidates", "Merging all sources, ranking, and selecting top candidates...")
     stage_start = datetime.now(timezone.utc)
 
@@ -391,22 +434,26 @@ async def generate_enriched_report(
     main_candidates = [c for c in candidates if c["domain_category"] != "cross_domain"][:max_gaps]
     cross_candidates = [c for c in candidates if c["domain_category"] == "cross_domain"][:10]
 
+    stage_duration = _elapsed(stage_start)
     stages.append({
         "name": "Candidate Building",
         "status": "complete",
         "total_candidates": len(candidates),
         "main_candidates": len(main_candidates),
         "cross_domain_candidates": len(cross_candidates),
-        "duration_seconds": _elapsed(stage_start),
+        "duration_seconds": stage_duration,
     })
-    logger.info("Stage 5 complete: %d main + %d cross-domain candidates",
-                len(main_candidates), len(cross_candidates))
+    logger.info(
+        "✓ Stage 5 DONE: %d total → %d main + %d cross-domain candidates (%.1fs)",
+        len(candidates), len(main_candidates), len(cross_candidates),
+        stage_duration,
+    )
 
     # ── Stage 5b: Fetch sample chunks for candidates missing them ──────
     all_selected = main_candidates + cross_candidates
     needs_chunks = [c for c in all_selected if not c.get("raw_supporting_chunks")]
     if needs_chunks:
-        logger.info("Fetching sample chunks for %d candidates missing them", len(needs_chunks))
+        _plog(f"Fetching sample chunks for {len(needs_chunks)} candidates missing them")
         embedding_model = _build_embedding_model(embedding_url)
         from qdrant_client import AsyncQdrantClient
         _qdrant = AsyncQdrantClient(url=qdrant_url)
@@ -433,9 +480,47 @@ async def generate_enriched_report(
 
     progress.completed_stages.append(stages[-1])
 
+    # ── Test Mode: Randomly sample 10-15 candidates (BEFORE LLM stages!) ──
+    if test_mode:
+        import random as _random
+        all_cands = main_candidates + cross_candidates
+        total_cands = len(all_cands)
+        sample_size = min(_random.randint(10, 15), total_cands)
+        sampled = _random.sample(all_cands, sample_size)
+        sampled_ids = {c["id"] for c in sampled}
+
+        # Split sampled into main and cross-domain
+        main_candidates = [c for c in main_candidates if c["id"] in sampled_ids]
+        cross_candidates = [c for c in cross_candidates if c["id"] in sampled_ids]
+
+        _plog(
+            f"⚠ TEST MODE: sampling {sample_size}/{total_cands} candidates "
+            f"({len(main_candidates)} main + {len(cross_candidates)} cross-domain)"
+        )
+        # Rebuild all_selected after sampling
+        all_selected = main_candidates + cross_candidates
+
+        if progress_callback:
+            await progress_callback(
+                PipelineProgress(
+                    run_id=run_id,
+                    status="running",
+                    current_stage=5,
+                    total_stages=8,
+                    stage_name="Test Mode Sampling",
+                    stage_detail=f"Test mode: {sample_size}/{total_cands} candidates selected",
+                    completed_stages=[s["name"] for s in stages],
+                )
+            )
+
     # ── Stage 6: Humanize topics (LLM) ──────────────────────────────────
-    logger.info("═══ Stage 6/7: Topic humanization via LLM ═══")
-    await _update_progress(6, "LLM Topic Humanization", "Generating human-readable titles and descriptions...")
+    num_topics = len(main_candidates + cross_candidates)
+    # Read parallel count from DGX_PARALLEL_REQUESTS env var (set via --parallel N)
+    humanize_concurrent = max(1, int(os.getenv("DGX_PARALLEL_REQUESTS", "1")))
+    _plog(
+        f"▶ STARTING Stage 6: LLM topic humanization ({num_topics} topics, max_concurrent={humanize_concurrent}, ETA ~{max(1, num_topics * 30 // humanize_concurrent // 60)} min)"
+    )
+    await _update_progress(6, "LLM Topic Humanization", f"{num_topics} topics, max_concurrent={humanize_concurrent}")
     stage_start = datetime.now(timezone.utc)
 
     from paperqa.stores.topic_humanizer import humanize_topics_batch
@@ -455,10 +540,20 @@ async def generate_enriched_report(
             "sample_chunks": sample_chunks,
         })
 
+    async def _s6_item(done: int, total: int) -> None:
+        await _update_progress(
+            6, "LLM Topic Humanization",
+            f"{done}/{total} topics done, max_concurrent={humanize_concurrent}",
+            items_done=done, items_total=total,
+        )
+
     humanized = await humanize_topics_batch(
         topics_data=topics_to_humanize,
         llm_api_base=llm_api_base,
         llm_model=llm_model,
+        max_concurrent=humanize_concurrent,
+        router=llm_router,
+        on_done=_s6_item,
     )
 
     for cand in main_candidates + cross_candidates:
@@ -468,22 +563,38 @@ async def generate_enriched_report(
             cand["title"] = h["title"]
             cand["description"] = h["description"]
 
+    stage_duration = _elapsed(stage_start)
     stages.append({
         "name": "Topic Humanization",
         "status": "complete",
         "topics_humanized": len(humanized),
-        "duration_seconds": _elapsed(stage_start),
+        "duration_seconds": stage_duration,
     })
-    logger.info("Stage 6 complete: %d topics humanized", len(humanized))
+    _plog(
+        f"✓ Stage 6 DONE: {len(humanized)} topics humanized ({stage_duration:.1f}s)"
+    )
 
     progress.completed_stages.append(stages[-1])
 
     # ── Stage 7: Evidence + LLM Assessment ───────────────────────────────
-    logger.info("═══ Stage 7/7: Evidence collection & LLM assessment ═══")
+    _plog(
+        f"▶ STARTING Stage 7: Evidence collection + LLM assessment "
+        f"({len(main_candidates)} main + {len(cross_candidates)} cross-domain)"
+    )
     await _update_progress(7, "Evidence Collection & LLM Assessment", "Fetching evidence from Qdrant and running LLM worthiness assessment...")
     stage_start = datetime.now(timezone.utc)
 
     cp_base = output_path / "checkpoints"
+    _s7_state = {"done": 0, "total": len(main_candidates) + len(cross_candidates)}
+
+    async def _s7_item(_done: int, _total: int) -> None:
+        _s7_state["done"] += 1
+        await _update_progress(
+            7, "Evidence Collection & LLM Assessment",
+            f"{_s7_state['done']}/{_s7_state['total']} candidates enriched",
+            items_done=_s7_state["done"], items_total=_s7_state["total"],
+        )
+
     enriched_gaps = await _enrich_candidates(
         candidates=main_candidates,
         category="main",
@@ -493,6 +604,7 @@ async def generate_enriched_report(
         llm_api_base=llm_api_base,
         llm_model=llm_model,
         checkpoint_dir=cp_base / "main",
+        on_item_done=_s7_item,
     )
 
     cross_domain_gaps = await _enrich_candidates(
@@ -504,20 +616,30 @@ async def generate_enriched_report(
         llm_api_base=llm_api_base,
         llm_model=llm_model,
         checkpoint_dir=cp_base / "cross_domain",
+        on_item_done=_s7_item,
     )
 
+    stage_duration = _elapsed(stage_start)
     stages.append({
         "name": "Evidence & Assessment",
         "status": "complete",
         "main_enriched": len(enriched_gaps),
         "cross_domain_enriched": len(cross_domain_gaps),
-        "duration_seconds": _elapsed(stage_start),
+        "duration_seconds": stage_duration,
     })
-    logger.info("Stage 7 complete: %d main + %d cross-domain enriched",
-                len(enriched_gaps), len(cross_domain_gaps))
+    progress.completed_stages.append(stages[-1])
+    logger.info(
+        "✓ Stage 7 DONE: %d main + %d cross-domain gaps enriched (%.1fs)",
+        len(enriched_gaps), len(cross_domain_gaps),
+        stage_duration,
+    )
 
     # ── Stage 8: Turkish translation of worthy gaps ──────────────────────
-    logger.info("═══ Stage 8/8: Turkish Translation of Worthy Gaps ═══")
+    worthy_count = sum(
+        1 for g in enriched_gaps
+        if g.llm_assessment and g.llm_assessment.get("paper_worthy") == "worthy"
+    )
+    _plog(f"▶ STARTING Stage 8: Turkish translation ({worthy_count} worthy gaps)")
     await _update_progress(8, "Turkish Translation", "Translating worthy gaps to Turkish...")
     stage_start = datetime.now(timezone.utc)
 
@@ -525,20 +647,33 @@ async def generate_enriched_report(
         g for g in enriched_gaps
         if g.llm_assessment and g.llm_assessment.get("paper_worthy") == "worthy"
     ]
+    async def _s8_item(done: int, total: int) -> None:
+        await _update_progress(
+            8, "Turkish Translation",
+            f"{done}/{total} worthy gaps translated",
+            items_done=done, items_total=total,
+        )
+
     if worthy_gaps:
         await _translate_worthy_gaps_to_tr(
             worthy_gaps=worthy_gaps,
             llm_api_base=llm_api_base,
             llm_model=llm_model,
+            llm_router=llm_router,
+            on_item_done=_s8_item,
         )
 
+    stage_duration = _elapsed(stage_start)
     stages.append({
         "name": "Turkish Translation",
         "status": "complete",
         "worthy_gaps_translated": len(worthy_gaps),
-        "duration_seconds": _elapsed(stage_start),
+        "duration_seconds": stage_duration,
     })
-    logger.info("Stage 8 complete: %d worthy gaps translated", len(worthy_gaps))
+    logger.info(
+        "✓ Stage 8 DONE: %d worthy gaps translated (%.1fs)",
+        len(worthy_gaps), stage_duration,
+    )
 
     progress.completed_stages.append(stages[-1])
 
@@ -609,20 +744,29 @@ async def generate_enriched_report(
                 "openalex", "novelpy", "topic_humanizer",
                 "gap_evidence", "gap_assessment", "gap_translation",
             ],
+            "test_mode": test_mode,
+            "started_at": pipeline_start.isoformat(),
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "duration_seconds": round(_elapsed(pipeline_start), 1),
         },
     )
 
     # Save to disk
-    _save_report(report, output_path / "report")
+    _save_report(report, output_path / "report", test_mode)
 
     progress.status = "completed"
-    progress.completed_stages.append(stages[-1])
+    # Identity guard: stage 8 already appended its own record at stage close;
+    # without this check the final block used to duplicate it (cp-311 audit).
+    if not progress.completed_stages or progress.completed_stages[-1] is not stages[-1]:
+        progress.completed_stages.append(stages[-1])
     await _update_progress(8, "Complete", f"Done: {len(enriched_gaps)} gaps, {worthy_count} worthy")
 
-    logger.info("═══ Enriched report generation complete ═══")
-    logger.info("  Main gaps: %d", len(enriched_gaps))
-    logger.info("  Cross-domain: %d", len(cross_domain_gaps))
-    logger.info("  Worthy: %d", worthy_count)
+    total_duration = _elapsed(pipeline_start)
+    _plog("═══ PIPELINE COMPLETE ═══")
+    _plog(f"  Main gaps: {len(enriched_gaps)}")
+    _plog(f"  Cross-domain: {len(cross_domain_gaps)}")
+    _plog(f"  Worthy: {worthy_count}")
+    _plog(f"  Total pipeline duration: {total_duration:.1f}s ({total_duration / 60:.1f} min)")
 
     return report
 
@@ -735,6 +879,7 @@ def _build_candidates(
         topic_name = missing.get("topic_name", "")
         global_count = missing.get("global_count", 1)
         our_count = missing.get("our_count", 0)
+        mention_count = missing.get("mention_count", global_count)
         ratio = missing.get("ratio", 1.0)
 
         score = (openalex_domain_scores or {}).get(topic_name, 0.0)
@@ -755,8 +900,8 @@ def _build_candidates(
             "title": topic_name,
             "raw_title": topic_name,
             "description": (
-                f"Global topic with {global_count} works worldwide "
-                f"but only {our_count} in corpus (coverage: {ratio:.2%})"
+                f"Domain-relevant topic (mentioned in {mention_count} OpenAlex works) "
+                f"but only {our_count} chunks in corpus (coverage ratio: {ratio:.2f})"
             ),
             "domain_category": domain_cat,
             "domain_relevance_score": score,
@@ -934,6 +1079,7 @@ async def _enrich_candidates(
     llm_api_base: str,
     llm_model: str,
     checkpoint_dir: Path | None = None,
+    on_item_done: Any = None,
 ) -> list[EnrichedGap]:
     """Enrich candidates with real evidence and LLM assessment.
 
@@ -980,9 +1126,11 @@ async def _enrich_candidates(
     # ── Parallel enrichment using asyncio.gather + Semaphore ──
     # Each gap is enriched independently: evidence collection + LLM assessment.
     # We use max_concurrent=2 by default (LM Studio safe). Override via env var.
-    max_concurrent_enrich = int(os.getenv("GAP_ENRICH_MAX_CONCURRENT", "16"))
+    max_concurrent_enrich = int(os.getenv("GAP_ENRICH_MAX_CONCURRENT", "2"))
     max_enrich_retries = int(os.getenv("GAP_ENRICH_MAX_RETRIES", "3"))
     enrich_semaphore = asyncio.Semaphore(max_concurrent_enrich)
+    logger.info("Gap enrichment: max_concurrent=%d, max_retries=%d",
+                max_concurrent_enrich, max_enrich_retries)
 
     async def _enrich_single_gap(i: int, cand: dict[str, Any]):
         """Enrich a single gap candidate with evidence + LLM assessment."""
@@ -1039,17 +1187,18 @@ async def _enrich_candidates(
                     )
                     break
                 except Exception as e:
+                    clean_err = _clean_error(e)
                     if e_attempt < max_enrich_retries:
                         wait = 2 ** (e_attempt + 1)
                         logger.warning(
                             "Evidence fetch for %s attempt %d failed: %s — retry in %ds",
-                            gap_id, e_attempt + 1, e, wait,
+                            gap_id, e_attempt + 1, clean_err, wait,
                         )
                         await asyncio.sleep(wait)
                     else:
                         logger.warning(
                             "Evidence collection failed for %s after %d attempts: %s",
-                            gap_id, max_enrich_retries + 1, e,
+                            gap_id, max_enrich_retries + 1, clean_err,
                         )
 
             if evidence is not None:
@@ -1098,17 +1247,18 @@ async def _enrich_candidates(
                         }
                         break
                     except Exception as e:
+                        clean_err = _clean_error(e)
                         if a_attempt < max_enrich_retries:
                             wait = 2 ** (a_attempt + 1)
                             logger.warning(
                                 "LLM assessment for %s attempt %d failed: %s — retry in %ds",
-                                gap_id, a_attempt + 1, e, wait,
+                                gap_id, a_attempt + 1, clean_err, wait,
                             )
                             await asyncio.sleep(wait)
                         else:
                             logger.warning(
                                 "LLM assessment failed for %s after %d attempts: %s",
-                                gap_id, max_enrich_retries + 1, e,
+                                gap_id, max_enrich_retries + 1, clean_err,
                             )
 
             return EnrichedGap(
@@ -1131,8 +1281,22 @@ async def _enrich_candidates(
                 evidence_sources=cand["evidence_sources"],
             )
 
+    done_counter = 0
+
+    async def _traced_task(i: int, cand: dict[str, Any]):
+        nonlocal done_counter
+        try:
+            return await _enrich_single_gap(i, cand)
+        finally:
+            done_counter += 1
+            if on_item_done:
+                try:
+                    await on_item_done(done_counter, len(candidates))
+                except Exception:
+                    pass
+
     tasks = [
-        _enrich_single_gap(i, cand)
+        _traced_task(i, cand)
         for i, cand in enumerate(candidates)
     ]
     enrich_results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -1165,6 +1329,8 @@ async def _translate_worthy_gaps_to_tr(
     worthy_gaps: list[EnrichedGap],
     llm_api_base: str,
     llm_model: str,
+    llm_router: Any = None,
+    on_item_done: Any = None,
 ) -> None:
     """Translate worthy gap content to Turkish via LLM, storing in tr_* fields.
 
@@ -1173,7 +1339,7 @@ async def _translate_worthy_gaps_to_tr(
     """
     import httpx
 
-    llm_model_clean = llm_model.split("/")[-1] if "/" in llm_model else llm_model
+    llm_model_clean = "unsloth/qwen3.5-9b"  # Non-thinking model for translation
     api_url = f"{llm_api_base.rstrip('/')}/chat/completions"
 
     to_translate = [g for g in worthy_gaps if not g.tr_title]
@@ -1207,26 +1373,56 @@ async def _translate_worthy_gaps_to_tr(
         )
 
         try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                resp = await client.post(
-                    api_url,
-                    json={
-                        "model": llm_model_clean,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": json.dumps(payload)},
-                        ],
-                        "max_tokens": 4000,
-                        "temperature": 0,
-                    },
+            # Use router if available (failover support), otherwise direct httpx
+            if llm_router is not None:
+                data = await llm_router.chat_completion(
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": json.dumps(payload)},
+                    ],
+                    max_tokens=4000,
+                    temperature=0,
+                    timeout=120.0,
                 )
-                resp.raise_for_status()
-                data = resp.json()
                 content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+            else:
+                _touch_llm()
+                async with httpx.AsyncClient(timeout=120.0) as client:
+                    resp = await client.post(
+                        api_url,
+                        json={
+                            "model": llm_model_clean,
+                            "messages": [
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": json.dumps(payload)},
+                            ],
+                            "max_tokens": 4000,
+                            "temperature": 0,
+                            "enable_thinking": False,
+                        },
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
 
-            # Strip markdown code fences
-            content = content.replace("```json", "").replace("```", "").strip()
-            tr = json.loads(content)
+            # Robust JSON extraction — handle thinking tags, code fences, etc.
+            import re as _re
+            # Strip thinking/reasoning tags
+            content = _re.sub(r'<[aA]nt?Thinking[^>]*>.*?</[aA]nt?Thinking>', '', content, flags=_re.DOTALL)
+            # Try code fences first
+            code_matches = _re.findall(r'```(?:json)?\s*\n?(.*?)\n?```', content, _re.DOTALL)
+            tr = None
+            for cm in code_matches:
+                try:
+                    tr = json.loads(cm.strip())
+                    break
+                except json.JSONDecodeError:
+                    continue
+            if tr is None:
+                # Strip fences and try direct parse
+                content = _re.sub(r'```(?:json)?\s*', '', content)
+                content = content.replace('```', '').strip()
+                tr = json.loads(content)
 
             gap.tr_title = tr.get("title") or gap.title
             gap.tr_description = tr.get("description") or gap.description
@@ -1235,18 +1431,30 @@ async def _translate_worthy_gaps_to_tr(
                 gap.llm_assessment["tr_reasoning"] = tr.get("reasoning") or gap.llm_assessment.get("reasoning", "")
                 gap.llm_assessment["tr_suggested_focus"] = tr.get("suggested_focus") or gap.llm_assessment.get("suggested_focus", "")
                 # Parse translated concerns back into array
-                tr_concerns_text = tr.get("concerns", "") or ""
-                if tr_concerns_text.strip():
+                tr_concerns_raw = tr.get("concerns", "") or ""
+                if isinstance(tr_concerns_raw, list):
+                    # LLM returned concerns as a list already
+                    gap.llm_assessment["tr_concerns"] = [
+                        str(c).strip() for c in tr_concerns_raw if str(c).strip()
+                    ]
+                elif isinstance(tr_concerns_raw, str) and tr_concerns_raw.strip():
+                    # LLM returned concerns as a bullet list string
                     gap.llm_assessment["tr_concerns"] = [
                         c.strip().lstrip("- ").strip()
-                        for c in tr_concerns_text.split("\n")
+                        for c in tr_concerns_raw.split("\n")
                         if c.strip()
                     ]
                 gap.llm_assessment["tr_verification_notes"] = tr.get("verification_notes") or gap.llm_assessment.get("verification_notes", "")
 
             logger.info("  [%d/%d] %s translated OK", i + 1, len(to_translate), gap.id)
         except Exception as e:
-            logger.warning("  [%d/%d] %s translation failed: %s", i + 1, len(to_translate), gap.id, e)
+            logger.debug("  [%d/%d] %s translation unavailable: %s", i + 1, len(to_translate), gap.id, e)
+
+        if on_item_done:
+            try:
+                await on_item_done(i + 1, len(to_translate))
+            except Exception:
+                pass
 
     logger.info("Turkish translation complete: %d/%d gaps done", len(to_translate), len(worthy_gaps))
 
@@ -1276,6 +1484,7 @@ def _build_embedding_model(embedding_url: str, embedding_model: str | None = Non
             pass
 
         async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            _touch_embedding()
             async with httpx.AsyncClient(timeout=60.0) as client:
                 response = await client.post(
                     f"{self.api_base}/v1/embeddings",
@@ -1305,7 +1514,7 @@ def _elapsed(start: datetime) -> float:
     return round((datetime.now(timezone.utc) - start).total_seconds(), 1)
 
 
-def _save_report(report: EnrichedReport, output_dir: Path) -> None:
+def _save_report(report: EnrichedReport, output_dir: Path, test_mode: bool = False) -> None:
     """Save report as JSON and markdown, versioned."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1320,9 +1529,10 @@ def _save_report(report: EnrichedReport, output_dir: Path) -> None:
         "metadata": report.metadata,
     }
 
-    # Versioned filename: report_v20260622_1430.json
+    # Versioned filename: report_v20260622_1430.json (or report_v20260622_1430_test.json for test mode)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M")
-    versioned_name = f"report_v{timestamp}.json"
+    test_suffix = "_test" if test_mode else ""
+    versioned_name = f"report_v{timestamp}{test_suffix}.json"
     versioned_path = output_dir / versioned_name
     with open(versioned_path, "w") as f:
         json.dump(report_dict, f, indent=2, ensure_ascii=False)

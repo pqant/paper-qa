@@ -8,6 +8,7 @@ All assessments are verified against concrete evidence.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -85,45 +86,55 @@ async def assess_gap_worthiness(
 
     prompt = _build_assessment_prompt(gap, evidence)
 
-    try:
-        response = await _call_llm(
-            prompt=prompt,
-            llm_api_base=llm_api_base,
-            llm_model=llm_model,
-            temperature=0.1,  # Low temperature for consistency
-            max_tokens=2000,
-        )
+    # Retry up to 3 times if LLM fails to produce valid JSON
+    max_retries = 3
+    last_error: Exception | None = None
 
-        # Parse response — LLM may wrap JSON in markdown fences or preamble
-        assessment_data = _extract_json(response)
-        if assessment_data is None:
-            raise ValueError(f"Could not extract JSON from LLM response ({len(response)} chars)")
+    for attempt in range(max_retries):
+        try:
+            response = await _call_llm(
+                prompt=prompt,
+                llm_api_base=llm_api_base,
+                llm_model=llm_model,
+                temperature=0.1,  # Low temperature for consistency
+                max_tokens=2000,
+            )
 
-        assessment = PaperWorthinessAssessment(
-            paper_worthy=assessment_data.get("paper_worthy", "insufficient_evidence"),
-            confidence=assessment_data.get("confidence", 0.0),
-            recommended_paper_type=assessment_data.get("recommended_paper_type"),
-            reasoning=assessment_data.get("reasoning", ""),
-            concerns=assessment_data.get("concerns", []),
-            suggested_focus=assessment_data.get("suggested_focus"),
-            gap_explanation=assessment_data.get("gap_explanation"),
-        )
+            # Parse response — LLM may wrap JSON in markdown fences or preamble
+            assessment_data = _extract_json(response)
+            if assessment_data is None:
+                raise ValueError(f"Could not extract JSON from LLM response ({len(response)} chars)")
 
-        # Verify assessment against evidence (passes gap for domain check)
-        _verify_assessment_against_evidence(assessment, evidence, gap)
+            assessment = PaperWorthinessAssessment(
+                paper_worthy=assessment_data.get("paper_worthy", "insufficient_evidence"),
+                confidence=assessment_data.get("confidence", 0.0),
+                recommended_paper_type=assessment_data.get("recommended_paper_type"),
+                reasoning=assessment_data.get("reasoning", ""),
+                concerns=assessment_data.get("concerns", []),
+                suggested_focus=assessment_data.get("suggested_focus"),
+                gap_explanation=assessment_data.get("gap_explanation"),
+            )
 
-        return assessment
+            # Verify assessment against evidence (passes gap for domain check)
+            _verify_assessment_against_evidence(assessment, evidence, gap)
 
-    except Exception as e:
-        logger.warning(f"LLM assessment failed for gap '{gap.title}': {e}")
-        # Return conservative assessment on failure
-        return PaperWorthinessAssessment(
-            paper_worthy="insufficient_evidence",
-            confidence=0.0,
-            reasoning=f"Assessment failed: {str(e)}",
-            evidence_verified=False,
-            verification_notes="LLM call failed - manual review required",
-        )
+            return assessment
+
+        except Exception as e:
+            last_error = e
+            if attempt < max_retries - 1:
+                wait = 2 ** (attempt + 1)  # 2s, 4s
+                await asyncio.sleep(wait)
+
+    # All retries exhausted — silent fallback, no warning spam
+    logger.debug("LLM assessment fallback for '%s' after %d retries: %s", gap.title, max_retries, last_error)
+    return PaperWorthinessAssessment(
+        paper_worthy="insufficient_evidence",
+        confidence=0.0,
+        reasoning="Assessment unavailable — will be reviewed manually.",
+        evidence_verified=False,
+        verification_notes="LLM call failed — manual review required",
+    )
 
 
 def _build_assessment_prompt(
@@ -335,6 +346,13 @@ async def _call_llm(
     """Call LLM and return response."""
     import litellm
 
+    try:
+        from api.activity import touch_llm as _touch_llm
+
+        _touch_llm()
+    except Exception:
+        pass
+
     # OpenAI-compatible local servers (LM Studio, vLLM) require a non-empty api_key
     # for the HTTP client even when the server ignores it.
     api_key = (
@@ -350,116 +368,124 @@ async def _call_llm(
         messages=[{"role": "user", "content": prompt}],
         temperature=temperature,
         max_tokens=4000,
-        response_format={
-            "type": "json_schema",
-            "json_schema": {
-                "name": "assessment",
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "paper_worthy": {"type": "string", "enum": ["worthy", "not_worthy", "insufficient_evidence"]},
-                        "confidence": {"type": "number"},
-                        "recommended_paper_type": {"type": ["string", "null"]},
-                        "reasoning": {"type": "string"},
-                        "concerns": {"type": "array", "items": {"type": "string"}},
-                        "suggested_focus": {"type": ["string", "null"]},
-                        "gap_explanation": {"type": ["string", "null"]},
-                    },
-                    "required": ["paper_worthy", "confidence", "reasoning", "concerns", "gap_explanation"],
-                },
-                "strict": True,
-            },
-        },
+        # No json_schema — LM Studio ignores it, model outputs reasoning + JSON
     )
 
     msg = response["choices"][0]["message"]
     content = msg.get("content", "") or ""
     reasoning = msg.get("reasoning_content", "") or ""
 
-    # Combine both fields — reasoning models put JSON in reasoning_content
+    # Try content first (normal case: JSON in content)
+    if content:
+        result = _extract_json(content)
+        if result:
+            return content
+
+    # Try reasoning (JSON in reasoning_content)
+    if reasoning:
+        result = _extract_json(reasoning)
+        if result:
+            return reasoning
+
+    # Fallback: combined (reasoning has thinking, content has JSON)
     combined = f"{reasoning}\n\n{content}" if reasoning and content else (content or reasoning)
+    result = _extract_json(combined)
+    if result:
+        return combined
+
     return combined
 
 
 def _extract_json(text: str) -> dict | None:
-    """Extract a JSON object from LLM output that may contain preamble, markdown fences, or thinking."""
+    """Extract a JSON object from LLM output that may contain thinking tags, code fences, or preamble."""
     import re
 
     if not text or not text.strip():
         return None
 
+    # Strip ALL thinking/reasoning tags
+    cleaned = re.sub(r'<[aA]nt?Thinking[^>]*>.*?</[aA]nt?Thinking>', '', text, flags=re.DOTALL)
+    cleaned = re.sub(r'<reasoning[^>]*>.*?</reasoning>', '', cleaned, flags=re.DOTALL)
+
+    # Try extracting JSON from ```json ... ``` code blocks first
+    code_matches = re.findall(r'```(?:json)?\s*\n?(.*?)\n?```', cleaned, re.DOTALL)
+    best_code_match = None
+    for match in code_matches:
+        try:
+            obj = json.loads(match.strip())
+            if isinstance(obj, dict) and "paper_worthy" in obj:
+                return obj
+            # Remember last valid dict from code fence as fallback
+            if isinstance(obj, dict):
+                best_code_match = obj
+        except json.JSONDecodeError:
+            continue
+
     # Strip markdown code fences
-    cleaned = re.sub(r"```(?:json)?\s*", "", text)
-    cleaned = cleaned.replace("```", "")
+    stripped = re.sub(r"```(?:json)?\s*", "", cleaned)
+    stripped = stripped.replace("```", "").strip()
 
-    # Strategy 1: Find the last occurrence of "paper_worthy" and look for a
-    # JSON object that contains it. This handles models that output reasoning
-    # first, then JSON at the end.
-    last_pw = cleaned.rfind('"paper_worthy"')
+    # Strategy 1: Find the last occurrence of "paper_worthy" and extract JSON
+    last_pw = stripped.rfind('"paper_worthy"')
     if last_pw != -1:
-        # Find the opening brace before "paper_worthy"
-        brace_before = cleaned.rfind("{", 0, last_pw + 1)
+        brace_before = stripped.rfind("{", 0, last_pw + 1)
         if brace_before != -1:
-            # Find matching closing brace
-            depth = 0
-            in_string = False
-            escape_next = False
-            for i in range(brace_before, len(cleaned)):
-                ch = cleaned[i]
-                if escape_next:
-                    escape_next = False
-                    continue
-                if ch == '\\' and in_string:
-                    escape_next = True
-                    continue
-                if ch == '"' and not escape_next:
-                    in_string = not in_string
-                if not in_string:
-                    if ch == '{' or ch == '[':
-                        depth += 1
-                    elif ch == '}' or ch == ']':
-                        depth -= 1
-                        if depth == 0:
-                            try:
-                                obj = json.loads(cleaned[brace_before:i + 1])
-                                if isinstance(obj, dict) and "paper_worthy" in obj:
-                                    return obj
-                            except (json.JSONDecodeError, ValueError):
-                                pass
-                            break
+            obj, _ = _find_json_object_from_brace(stripped, brace_before)
+            if obj and "paper_worthy" in obj:
+                return obj
 
-    # Strategy 2: Try all opening braces as fallback
-    brace_start = cleaned.find('{')
+    # Strategy 2: Try all opening braces — keep searching until we find a valid dict with paper_worthy
+    brace_start = stripped.find('{')
     while brace_start != -1:
-        depth = 0
-        in_string = False
-        escape_next = False
-        for i in range(brace_start, len(cleaned)):
-            ch = cleaned[i]
-            if escape_next:
-                escape_next = False
-                continue
-            if ch == '\\' and in_string:
-                escape_next = True
-                continue
-            if ch == '"' and not escape_next:
-                in_string = not in_string
-            if not in_string:
-                if ch == '{' or ch == '[':
-                    depth += 1
-                elif ch == '}' or ch == ']':
-                    depth -= 1
-                    if depth == 0:
-                        try:
-                            obj = json.loads(cleaned[brace_start:i + 1])
-                            if isinstance(obj, dict) and "paper_worthy" in obj:
-                                return obj
-                        except (json.JSONDecodeError, ValueError):
-                            pass
-                        break
-        brace_start = cleaned.find('{', brace_start + 1)
+        obj, next_pos = _find_json_object_from_brace(stripped, brace_start)
+        if obj and "paper_worthy" in obj:
+            return obj
+        # If we found a valid JSON but without paper_worthy, remember it
+        brace_start = stripped.find('{', max(brace_start + 1, next_pos))
+
+    # Strategy 3: Fallback — return any valid dict from code fence (even without paper_worthy)
+    if best_code_match is not None:
+        return best_code_match
 
     return None
+
+
+def _find_json_object_from_brace(text: str, brace_pos: int) -> tuple[dict | None, int]:
+    """Find a valid JSON object starting at brace_pos.
+    Returns (parsed_dict_or_None, next_search_position).
+    """
+    depth = 0
+    in_string = False
+    escape_next = False
+    end_pos = 0
+
+    for i in range(brace_pos, len(text)):
+        ch = text[i]
+        if escape_next:
+            escape_next = False
+            continue
+        if ch == '\\' and in_string:
+            escape_next = True
+            continue
+        if ch == '"' and not escape_next:
+            in_string = not in_string
+        if not in_string:
+            if ch == '{' or ch == '[':
+                depth += 1
+            elif ch == '}' or ch == ']':
+                depth -= 1
+                if depth == 0:
+                    end_pos = i + 1
+                    break
+
+    if end_pos == 0:
+        return None, i + 1
+
+    try:
+        obj = json.loads(text[brace_pos:end_pos])
+        return obj, end_pos
+    except (json.JSONDecodeError, ValueError):
+        return None, end_pos
 
 
 def get_domain_name() -> str:
