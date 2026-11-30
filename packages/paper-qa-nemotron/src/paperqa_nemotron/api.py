@@ -91,6 +91,12 @@ NemotronParseToolName: TypeAlias = Literal[
     "markdown_bbox", "markdown_no_bbox", "detection_only"
 ]
 
+# nemotron-parse resizes each input image (preserving aspect ratio) to fit within this
+# target height x width canvas. These are the model's native input dimensions:
+# https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-v1.1/blob/fd1e3c6ba0b61a6dcab5a905f0ff92c5b19f14a4/preprocessor_config.json#L22-L33
+NEMOTRON_PARSE_TARGET_HEIGHT = 2048  # px
+NEMOTRON_PARSE_TARGET_WIDTH = 1648  # px
+
 
 class NemotronParseBBox(BaseModel):
     """
@@ -159,6 +165,68 @@ class NemotronParseBBox(BaseModel):
             self.ymin * height,
             self.xmax * width,
             self.ymax * height,
+        )
+
+    def to_original_coordinates(
+        self,
+        height: float,
+        width: float,
+        target_height: int = NEMOTRON_PARSE_TARGET_HEIGHT,
+        target_width: int = NEMOTRON_PARSE_TARGET_WIDTH,
+    ) -> tuple[float, float, float, float]:
+        """Map this canvas-normalized bbox to original-image pixel coordinates.
+
+        Port of https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-v1.1/blob/fd1e3c6ba0b61a6dcab5a905f0ff92c5b19f14a4/postprocessing.py#L23-L53
+
+        nemotron-parse resizes each input image (preserving aspect ratio)
+        and center-pads it to a `target_height` x `target_width` canvas,
+        then emits bounding boxes normalized to that padded canvas.
+        SEE its image processor's LongestMaxSize resize:
+        https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-v1.1/blob/fd1e3c6ba0b61a6dcab5a905f0ff92c5b19f14a4/hf_nemotron_parse_processor.py#L151-L170
+        and its centered white PadIfNeeded:
+        https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-v1.1/blob/fd1e3c6ba0b61a6dcab5a905f0ff92c5b19f14a4/hf_nemotron_parse_processor.py#L74-L82
+
+        This method inverts that (the aspect-preserving resize, then centered padding)
+        to recover original-image pixels. It is needed for the model's raw output,
+        i.e. when you run the weights yourself via vLLM or HuggingFace `transformers`,
+        as NVIDIA's example.py does:
+        https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-v1.1/blob/fd1e3c6ba0b61a6dcab5a905f0ff92c5b19f14a4/example.py#L34
+
+        NOTE: NVIDIA's hosted NIM returns coordinates already in input-image space,
+        as opposed to the model's padded-canvas space, so NIM responses do not need it.
+        Contrast `to_page_coordinates`, which just scales coordinates already relative to the page.
+
+        Args:
+            height: Original ("pre-letterbox") image height (px).
+            width: Original ("pre-letterbox") image width (px).
+            target_height: Canvas height (px) the model normalized coordinates against.
+            target_width: Canvas width (px) the model normalized coordinates against.
+
+        Returns:
+            Four-tuple of (xmin, ymin, xmax, ymax), in original-image pixel coordinates.
+                Returned coordinates can fall outside the image (negative, or past
+                width/height) when the box overlaps the padded canvas region, matching
+                NVIDIA's reference `transform_bbox_to_original`. Clamp the returned
+                coordinates to the image bounds if you need in-bounds values.
+        """
+        aspect_ratio = width / height
+        # Replicate the model's "LongestMaxSize" resize (only shrinks oversized inputs)
+        resized_width, resized_height = width, height
+        if height > target_height:
+            resized_height = target_height
+            resized_width = int(resized_height * aspect_ratio)
+        if resized_width > target_width:
+            resized_width = target_width
+            resized_height = int(resized_width / aspect_ratio)
+        # Centered padding (matching the Albumentations PadIfNeeded)
+        # SEE: https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-v1.1/blob/fd1e3c6ba0b61a6dcab5a905f0ff92c5b19f14a4/hf_nemotron_parse_processor.py#L74-L82
+        pad_left = (target_width - resized_width) // 2
+        pad_top = (target_height - resized_height) // 2
+        return (
+            (self.xmin * target_width - pad_left) * width / resized_width,
+            (self.ymin * target_height - pad_top) * height / resized_height,
+            (self.xmax * target_width - pad_left) * width / resized_width,
+            (self.ymax * target_height - pad_top) * height / resized_height,
         )
 
     def iou(self, other: "NemotronParseBBox") -> float:
@@ -249,7 +317,7 @@ class NemotronParseMarkdown(BaseModel):
 class NemotronParseMarkdownBBox(NemotronParseAnnotatedBBox, NemotronParseMarkdown):
     """Payload for 'markdown_bbox' tool, or merges with results from detection_only."""
 
-    text: str | None = Field(  # type: ignore[assignment]
+    text: str | None = Field(  # type: ignore[assignment]  # ty: ignore[invalid-attribute-override]
         description="Markdown text, or None if from detection_only without text."
     )
 
@@ -343,7 +411,7 @@ def _wait_exponential_for_nvidia_api_retry(retry_state: RetryCallState) -> float
     ):
         # Track TimeoutError (Nvidia API rate limit) count separately
         timeout_count: int = getattr(retry_state, "_timeout_error_count", 0) + 1
-        retry_state._timeout_error_count = timeout_count  # type: ignore[attr-defined]
+        retry_state._timeout_error_count = timeout_count  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
         # Temporarily override attempt_number for wait_exponential calculation
         with patch.object(retry_state, "attempt_number", timeout_count):
             return _NVIDIA_API_RETRY_WAIT(retry_state)
@@ -447,7 +515,7 @@ async def _call_nvidia_api(
         api_base=api_base,
         # Explicitly specify OpenAI-compatible provider over Nvidia NIM provider,
         # so this works with both Nvidia API and DGX Cloud Lepton
-        custom_llm_provider=litellm.types.utils.LlmProviders.CUSTOM_OPENAI,
+        custom_llm_provider=litellm.types.utils.LlmProviders.CUSTOM_OPENAI,  # ty: ignore[possibly-missing-submodule]
         **completion_kwargs,
     )
     if (
@@ -568,7 +636,7 @@ async def _call_sagemaker_api(
     tool_spec = ToolCall.from_name(tool_name).model_dump(
         exclude={"id": True, "function": {"arguments"}}
     )
-    payload = {  # noqa: FURB173
+    payload = {
         "model": model_name,
         "messages": [Message.create_message(images=[image]).model_dump(mode="json")],
         "tools": [tool_spec],
@@ -577,7 +645,7 @@ async def _call_sagemaker_api(
     }
 
     try:
-        session = get_session()
+        session = get_session()  # ty: ignore[call-non-callable]
     except TypeError as exc:
         raise ImportError(
             "Calling nemotron-parse on AWS SageMaker requires installing with the"
