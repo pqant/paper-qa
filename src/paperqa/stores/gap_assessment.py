@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -329,8 +330,10 @@ def _check_domain_relevance(gap: "GapCandidate", assessment: PaperWorthinessAsse
         assessment.reasoning.lower()
     )
 
-    # Count how many domain keywords appear
-    matches = sum(1 for kw in domain_keywords if kw in text_to_check)
+    # Count how many domain keywords appear (whole words only)
+    matches = sum(
+        1 for kw in domain_keywords if re.search(r"\b" + re.escape(kw) + r"\b", text_to_check, re.I)
+    )
 
     # If 0 matches, it's almost certainly off-domain
     return matches >= 1
