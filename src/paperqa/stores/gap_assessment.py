@@ -13,10 +13,32 @@ import json
 import logging
 import os
 import re
+import time
+from collections import Counter
 from dataclasses import dataclass
+from statistics import median
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# Accepted "paper_worthy" labels; samples with anything else are not voted on.
+_VALID_PAPER_WORTHY = ("worthy", "not_worthy", "insufficient_evidence")
+
+
+def _majority_verdict(verdicts: list[str], confidences: list[float]) -> tuple[str, float]:
+    """Strict-majority label over sampled verdicts; no strict majority falls back to
+    "insufficient_evidence". Confidence is the median over all sample confidences."""
+    if not verdicts:
+        return "insufficient_evidence", 0.0
+
+    counts = Counter(verdicts)
+    top = max(counts.values())
+    winners = [v for v, c in counts.items() if c == top]
+    med = float(median(confidences)) if confidences else 0.0
+
+    if len(winners) == 1:
+        return winners[0], med
+    return "insufficient_evidence", med
 
 
 @dataclass
@@ -51,9 +73,14 @@ class PaperWorthinessAssessment:
     # True when the LLM never returned parseable JSON (visibility only)
     llm_failed: bool = False
 
+    # B4: per-sample "paper_worthy" labels behind the majority verdict
+    sample_verdicts: list[str] = None
+
     def __post_init__(self):
         if self.concerns is None:
             self.concerns = []
+        if self.sample_verdicts is None:
+            self.sample_verdicts = []
 
 
 async def assess_gap_worthiness(
@@ -96,28 +123,47 @@ async def assess_gap_worthiness(
 
     for attempt in range(max_retries):
         try:
-            response = await _call_llm(
+            t0 = time.monotonic()
+            samples = await _call_llm(
                 prompt=prompt,
                 llm_api_base=llm_api_base,
                 llm_model=llm_model,
-                temperature=0.1,  # Low temperature for consistency
+                temperature=0.25,  # B4: n=3 sampling at 0.25 damps single-shot verdict noise
                 max_tokens=2000,
+                n=3,
             )
+            elapsed = time.monotonic() - t0
 
-            # Parse response — LLM may wrap JSON in markdown fences or preamble
-            assessment_data = _extract_json(response)
-            if assessment_data is None:
-                raise ValueError(f"Could not extract JSON from LLM response ({len(response)} chars)")
+            # Parse each sample - LLM may wrap JSON in markdown fences or preamble
+            parsed: list[dict] = []
+            for text in samples:
+                obj = _extract_json(text)
+                if obj and obj.get("paper_worthy") in _VALID_PAPER_WORTHY:
+                    parsed.append(obj)
+            if not parsed:
+                raise ValueError(f"No parseable verdict JSON in {len(samples)} LLM samples")
+
+            verdicts = [str(o["paper_worthy"]) for o in parsed]
+            confidences = [float(o.get("confidence", 0.0) or 0.0) for o in parsed]
+            paper_worthy, confidence = _majority_verdict(verdicts, confidences)
+
+            # Detail fields (reasoning etc.) come from the first sample matching the
+            # majority label; on a tie fallback the first parsed sample is used.
+            chosen = next(
+                (o for o in parsed if str(o["paper_worthy"]) == paper_worthy), parsed[0]
+            )
 
             assessment = PaperWorthinessAssessment(
-                paper_worthy=assessment_data.get("paper_worthy", "insufficient_evidence"),
-                confidence=assessment_data.get("confidence", 0.0),
-                recommended_paper_type=assessment_data.get("recommended_paper_type"),
-                reasoning=assessment_data.get("reasoning", ""),
-                concerns=assessment_data.get("concerns", []),
-                suggested_focus=assessment_data.get("suggested_focus"),
-                gap_explanation=assessment_data.get("gap_explanation"),
+                paper_worthy=paper_worthy,
+                confidence=confidence,
+                recommended_paper_type=chosen.get("recommended_paper_type"),
+                reasoning=chosen.get("reasoning", ""),
+                concerns=chosen.get("concerns", []),
+                suggested_focus=chosen.get("suggested_focus"),
+                gap_explanation=chosen.get("gap_explanation"),
+                sample_verdicts=verdicts,
             )
+            logger.info("S7 assessment samples %s in %.1fs", verdicts, elapsed)
 
             # Verify assessment against evidence (passes gap for domain check)
             _verify_assessment_against_evidence(assessment, evidence, gap)
@@ -349,8 +395,9 @@ async def _call_llm(
     llm_model: str,
     temperature: float,
     max_tokens: int,
-) -> str:
-    """Call LLM and return response."""
+    n: int = 1,
+) -> list[str]:
+    """Call LLM and return one completion text per sample (n choices)."""
     import litellm
 
     try:
@@ -375,32 +422,31 @@ async def _call_llm(
         messages=[{"role": "user", "content": prompt}],
         temperature=temperature,
         max_tokens=4000,
+        n=n,
         # No json_schema — LM Studio ignores it, model outputs reasoning + JSON
     )
 
-    msg = response["choices"][0]["message"]
-    content = msg.get("content", "") or ""
-    reasoning = msg.get("reasoning_content", "") or ""
+    texts: list[str] = []
+    for i in range(len(response["choices"])):
+        msg = response["choices"][i]["message"]
+        content = msg.get("content", "") or ""
+        reasoning = msg.get("reasoning_content", "") or ""
 
-    # Try content first (normal case: JSON in content)
-    if content:
-        result = _extract_json(content)
-        if result:
-            return content
+        # Try content first (normal case: JSON in content)
+        if content and _extract_json(content):
+            texts.append(content)
+            continue
 
-    # Try reasoning (JSON in reasoning_content)
-    if reasoning:
-        result = _extract_json(reasoning)
-        if result:
-            return reasoning
+        # Try reasoning (JSON in reasoning_content)
+        if reasoning and _extract_json(reasoning):
+            texts.append(reasoning)
+            continue
 
-    # Fallback: combined (reasoning has thinking, content has JSON)
-    combined = f"{reasoning}\n\n{content}" if reasoning and content else (content or reasoning)
-    result = _extract_json(combined)
-    if result:
-        return combined
+        # Fallback: combined (reasoning has thinking, content has JSON)
+        combined = f"{reasoning}\n\n{content}" if reasoning and content else (content or reasoning)
+        texts.append(combined)
 
-    return combined
+    return texts
 
 
 def _extract_json(text: str) -> dict | None:
