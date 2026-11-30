@@ -1244,6 +1244,7 @@ async def _enrich_candidates(
                             "gap_explanation": assessment.gap_explanation,
                             "evidence_verified": assessment.evidence_verified,
                             "verification_notes": assessment.verification_notes,
+                            "llm_failed": assessment.llm_failed,
                         }
                         break
                     except Exception as e:

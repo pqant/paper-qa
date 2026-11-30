@@ -48,6 +48,9 @@ class PaperWorthinessAssessment:
     evidence_verified: bool = False
     verification_notes: str | None = None
 
+    # True when the LLM never returned parseable JSON (visibility only)
+    llm_failed: bool = False
+
     def __post_init__(self):
         if self.concerns is None:
             self.concerns = []
@@ -127,14 +130,15 @@ async def assess_gap_worthiness(
                 wait = 2 ** (attempt + 1)  # 2s, 4s
                 await asyncio.sleep(wait)
 
-    # All retries exhausted — silent fallback, no warning spam
-    logger.debug("LLM assessment fallback for '%s' after %d retries: %s", gap.title, max_retries, last_error)
+    # All retries exhausted: visible fallback, warning + flag on the record
+    logger.warning("LLM assessment fallback for '%s' after %d retries: %s", gap.title, max_retries, last_error)
     return PaperWorthinessAssessment(
         paper_worthy="insufficient_evidence",
         confidence=0.0,
         reasoning="Assessment unavailable — will be reviewed manually.",
         evidence_verified=False,
         verification_notes="LLM call failed — manual review required",
+        llm_failed=True,
     )
 
 
