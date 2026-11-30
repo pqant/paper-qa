@@ -183,6 +183,26 @@ def _refresh_is_stale(refresh: dict) -> bool:
     return (datetime.now(timezone.utc) - dt).total_seconds() > _REFRESH_STALE_SECONDS
 
 
+def recover_interrupted_refresh() -> bool:
+    """Clear a running flag left behind by a dead process (boot-time only).
+
+    Called before any worker can exist in this process, so any running state
+    in the file is a lie from the previous lifetime; mark it interrupted so
+    the UI button unlocks and the next click starts a clean worker."""
+    with _registry_lock():
+        reg = load_registry()
+        if reg["refresh"]["state"] != "running":
+            return False
+        reg["refresh"] = {
+            "state": "idle",
+            "pct": 0,
+            "error": "interrupted by server restart",
+            "updated_at": _now_iso(),
+        }
+        save_registry(reg)
+        return True
+
+
 def start_refresh(**worker_kwargs) -> bool:
     """Launch the background refresh if none is running (single-flight).
 
