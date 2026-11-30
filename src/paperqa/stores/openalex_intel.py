@@ -18,6 +18,7 @@ openalex_intel collection only.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -44,10 +45,16 @@ def _now_iso() -> str:
 
 
 def _slug(label: str) -> str:
-    cleaned = "".join(c if c.isalnum() else "-" for c in label.strip().lower())
+    """Cache key for a label. The bare slug alone would let two labels that
+    sanitize the same way (e.g. "a b" vs "a-b") share one cache entry, so the
+    key also carries a digest of the normalized label (F8)."""
+    normalized = label.strip().lower()
+    cleaned = "".join(c if c.isalnum() else "-" for c in normalized)
     while "--" in cleaned:
         cleaned = cleaned.replace("--", "-")
-    return cleaned.strip("-")
+    base = cleaned.strip("-") or "domain"
+    digest = hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:8]
+    return f"{base}-{digest}"
 
 
 def _cache_path() -> Path:
@@ -273,20 +280,27 @@ async def store_intel_docs(topic_id: str, docs: list[dict]) -> int:
     except Exception:
         await client.create_collection(
             _INTEL_COLLECTION,
-            vectors=models.VectorParams(
+            vectors_config=models.VectorParams(
                 size=len(vectors[0]), distance=models.Distance.COSINE
             ),
         )
     fetched_at = _now_iso()
     points = [
         models.PointStruct(
-            id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"{topic_id}|{d.get('doi', '')}")),
+            # Seeds are title-only; without a doi fallback every point would
+            # share one id and overwrite the others in the collection.
+            id=str(
+                uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"{topic_id}|{d.get('doi') or d.get('title', '')}",
+                )
+            ),
             payload={
                 "topic_id": topic_id,
                 "doi": d.get("doi", ""),
                 "title": d.get("title", ""),
                 "abstract": d.get("abstract", ""),
-                "source": _INTEL_COLLECTION,
+                "source": "openalex_seed",
                 "fetched_at": fetched_at,
             },
             vector=vec,
