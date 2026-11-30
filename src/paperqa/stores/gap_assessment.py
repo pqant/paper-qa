@@ -475,6 +475,10 @@ async def _call_llm(
         temperature=temperature,
         max_tokens=4000,
         n=n,
+        # Bound every call: a dead pooled keep-alive must never hang the worker.
+        timeout=float(os.getenv("LLM_REQUEST_TIMEOUT", "300")),
+        num_retries=1,
+        extra_headers={"Connection": "close"},
         # No json_schema — LM Studio ignores it, model outputs reasoning + JSON
     )
 
