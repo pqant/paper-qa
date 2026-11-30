@@ -1086,6 +1086,30 @@ def card_chunk_count(candidate: dict, evidence_total_chunks: int | None) -> int:
     return candidate.get("chunk_count", 0)
 
 
+def _load_resume_checkpoints(checkpoint_dir: Path) -> dict[str, dict]:
+    """Read resumable gap checkpoints (RESUME_MODE only).
+
+    Pre-B2 checkpoints predate evidence_total_chunks: their stored chunk_count
+    comes from before the gate ever counted evidence, so resuming them would
+    print a card number the gate never read. They are skipped (and their gaps
+    re-enriched) instead of resurfacing the stale count (F7).
+    """
+    cached: dict[str, dict] = {}
+    for cp_file in checkpoint_dir.glob("gap_*.json"):
+        try:
+            with open(cp_file) as f:
+                data = json.load(f)
+            if "evidence_total_chunks" not in data:
+                logger.info(
+                    "Ignoring pre-B2 checkpoint (no evidence_total_chunks): %s", cp_file.name
+                )
+                continue
+            cached[data["id"]] = data
+        except Exception as e:
+            logger.debug("Skipping corrupt checkpoint %s: %s", cp_file.name, e)
+    return cached
+
+
 # ── Enrichment (evidence + assessment) ───────────────────────────────────────
 
 
@@ -1132,13 +1156,7 @@ async def _enrich_candidates(
                 cp_file.unlink()
             logger.info("Cleared stale checkpoints in %s", checkpoint_dir)
         else:
-            for cp_file in checkpoint_dir.glob("gap_*.json"):
-                try:
-                    with open(cp_file) as f:
-                        data = json.load(f)
-                    cached[data["id"]] = data
-                except Exception as e:
-                    logger.debug("Skipping corrupt checkpoint %s: %s", cp_file.name, e)
+            cached = _load_resume_checkpoints(checkpoint_dir)
             if cached:
                 logger.info("Resuming with %d enriched gaps from checkpoint", len(cached))
 
