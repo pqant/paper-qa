@@ -16,11 +16,13 @@ registry only; the main corpus collection stays read-only (Task 11 guard).
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import fcntl
 import json
 import logging
 import os
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,6 +35,11 @@ MIN_MATERIAL_PAPERS = 15
 
 # Top N clusters that get LLM profiling per refresh.
 MAX_PROFILES = 60
+
+# A "running" refresh whose updated_at is older than this is assumed to come
+# from a crashed worker; start_refresh takes over instead of blocking forever
+# (F9). Comfortably above the minutes-long BERTopic fit + LLM profiling.
+_REFRESH_STALE_SECONDS = int(os.getenv("DOMAIN_REGISTRY_REFRESH_STALE_SECONDS", "3600"))
 
 _MODEL_PREFIXES = ("openai/", "azure/", "claude/", "gemini/")
 
@@ -51,15 +58,28 @@ class DomainProfile:
     openalex: dict | None = None
     status: str = "needs_material"  # run_ok | needs_material | stale
 
+    @classmethod
+    def from_dict(cls, data: dict) -> "DomainProfile":
+        """Rebuild a profile from its stored dict, ignoring unknown keys so
+        future registry fields never break older code paths."""
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in names})
+
     def to_gate(self):
-        """Build the per-run DomainGate (Task 6 type) from this profile."""
+        """Build the per-run DomainGate (Task 6 type) from this profile.
+
+        The route calls this instead of inlining the construction (F8). Blank
+        entries are dropped so a profile of empty strings falls back to the
+        DomainGate defaults rather than feeding them to the keyword matcher."""
         from paperqa.stores.gap_assessment import DomainGate
 
         defaults = DomainGate()
+        keywords = [str(k).strip() for k in self.gate_keywords if str(k).strip()]
+        venues = str(self.venues or "").strip()
         return DomainGate(
-            keywords=list(self.gate_keywords) or list(defaults.keywords),
+            keywords=keywords or list(defaults.keywords),
             examples=list(self.examples) or None,
-            venues=self.venues or defaults.venues,
+            venues=venues or defaults.venues,
         )
 
 
@@ -131,27 +151,62 @@ def _slug(label: str) -> str:
 _refresh_task: asyncio.Task | None = None
 
 
+@contextlib.contextmanager
+def _registry_lock():
+    """Serialize refresh-state read-modify-write across processes (F9).
+
+    flock is released by the OS if a holder dies, so the lock itself cannot
+    strand the registry in a locked state."""
+    path = _registry_path().with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def _refresh_is_stale(refresh: dict) -> bool:
+    """True when a running refresh stopped heartbeating (crashed worker)."""
+    if refresh.get("state") != "running":
+        return False
+    try:
+        dt = datetime.fromisoformat(str(refresh.get("updated_at")))
+    except (TypeError, ValueError):
+        return True
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - dt).total_seconds() > _REFRESH_STALE_SECONDS
+
+
 def start_refresh(**worker_kwargs) -> bool:
     """Launch the background refresh if none is running (single-flight).
 
     Must be called from a running event loop. Returns False when a worker is
-    already in flight; True when this call launched the task.
+    already in flight; True when this call launched the task. A running state
+    that has gone stale is assumed crashed and is taken over (F9).
     """
     global _refresh_task
-    reg = load_registry()
-    if reg["refresh"]["state"] == "running":
-        return False
-    reg["refresh"] = {"state": "running", "pct": 0, "error": None, "updated_at": _now_iso()}
-    save_registry(reg)
+    with _registry_lock():
+        reg = load_registry()
+        if reg["refresh"]["state"] == "running" and not _refresh_is_stale(reg["refresh"]):
+            return False
+        reg["refresh"] = {"state": "running", "pct": 0, "error": None, "updated_at": _now_iso()}
+        save_registry(reg)
     _refresh_task = asyncio.create_task(refresh_worker(**worker_kwargs))
     return True
 
 
 def _set_refresh(**changes) -> None:
-    reg = load_registry()
-    reg["refresh"].update(changes)
-    reg["refresh"]["updated_at"] = _now_iso()
-    save_registry(reg)
+    with _registry_lock():
+        reg = load_registry()
+        reg["refresh"].update(changes)
+        reg["refresh"]["updated_at"] = _now_iso()
+        save_registry(reg)
 
 
 async def refresh_worker(llm_api_base: str | None = None, llm_model: str | None = None) -> None:
@@ -167,6 +222,7 @@ async def refresh_worker(llm_api_base: str | None = None, llm_model: str | None 
             if profile is None:
                 continue
             profile.openalex = await _fetch_openalex(profile.label)
+            await _store_intel_seeds(profile)
             profile.corpus_paper_count = await _count_corpus(profile.anchors)
             profile.status = (
                 "run_ok" if profile.corpus_paper_count >= MIN_MATERIAL_PAPERS else "needs_material"
@@ -315,6 +371,26 @@ async def _fetch_openalex(label: str) -> dict | None:
     except Exception as exc:
         logger.warning("openalex signals unavailable for '%s': %s", label, exc)
         return None
+
+
+async def _store_intel_seeds(profile: DomainProfile) -> None:
+    """Best-effort: land the card's external sample titles into the separate
+    openalex_intel collection (spec section 8). The corpus is never a write
+    target; a seed-store failure only logs, it never fails the refresh."""
+    oa = profile.openalex or {}
+    topic_id = oa.get("topic_id")
+    titles = [str(t) for t in (oa.get("sample_titles") or []) if str(t).strip()]
+    if not topic_id or not titles:
+        return
+    try:
+        from paperqa.stores.openalex_intel import store_intel_docs
+
+        await store_intel_docs(
+            str(topic_id),
+            [{"title": t, "abstract": "", "doi": ""} for t in titles],
+        )
+    except Exception as exc:
+        logger.warning("openalex_intel seed store failed for '%s': %s", profile.label, str(exc)[:200])
 
 
 async def _count_corpus(anchors: list[str]) -> int:
