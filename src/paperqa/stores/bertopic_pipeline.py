@@ -81,11 +81,15 @@ async def extract_filtered_chunks(
     min_relevance: float | None = None,
     output_dir: str | None = None,
     progress_callback: Any = None,
+    keep_all: bool = False,
 ) -> tuple[list[str], list[np.ndarray], list[int], list[float], list[str], FilterStats]:
     """Scroll Qdrant and filter chunks by domain relevance in real-time.
 
     Instead of loading all chunks into memory, each batch is scored
-    immediately and only passing chunks are retained.
+    immediately and only passing chunks are retained. With keep_all=True every
+    chunk is retained (scores are still computed for stats), used by the
+    domain registry background fit which must see the FULL corpus, not the
+    domain-relevant slice.
 
     Args:
         domain_filter: Initialized EmbeddingDomainFilter.
@@ -184,7 +188,7 @@ async def extract_filtered_chunks(
                 else:
                     stats.irrelevant += 1
 
-                if s_val >= threshold:
+                if keep_all or s_val >= threshold:
                     texts.append(batch_texts[i])
                     embeddings.append(batch_vecs[i])
                     years.append(batch_years[i])
