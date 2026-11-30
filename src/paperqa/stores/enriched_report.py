@@ -1059,12 +1059,20 @@ def _compute_priority(
         "sparse_topic": 0.6,
     }.get(gap_type, 0.5)
 
-    evidence = min(1.0, chunk_count / 30) if chunk_count > 0 else 0.2
+    evidence = min(1.0, chunk_count / 30) if chunk_count > 0 else 0.0
 
     return round(
         0.35 * stat + 0.25 * domain_score + 0.20 * credibility + 0.20 * evidence,
         3,
     )
+
+
+def card_chunk_count(candidate: dict, evidence_total_chunks: int | None) -> int:
+    """Chunk count for the gap card: the evidence the gate counted wins;
+    fall back to the candidate's own count when no evidence was collected."""
+    if evidence_total_chunks is not None:
+        return evidence_total_chunks
+    return candidate.get("chunk_count", 0)
 
 
 # ── Enrichment (evidence + assessment) ───────────────────────────────────────
@@ -1147,7 +1155,7 @@ async def _enrich_candidates(
                 description=d["description"],
                 domain_category=d["domain_category"],
                 core_terms=d["core_terms"],
-                chunk_count=d["chunk_count"],
+                chunk_count=card_chunk_count(d, d.get("evidence_total_chunks")),
                 unique_papers=d.get("unique_papers", 0),
                 statistical_score=d.get("statistical_score", 0),
                 domain_relevance_score=d.get("domain_relevance_score", 0),
@@ -1269,7 +1277,7 @@ async def _enrich_candidates(
                 description=cand["description"],
                 domain_category=cand["domain_category"],
                 core_terms=cand["core_terms"],
-                chunk_count=cand["chunk_count"],
+                chunk_count=card_chunk_count(cand, evidence.total_chunks if evidence is not None else None),
                 unique_papers=unique_papers,
                 statistical_score=cand["statistical_score"],
                 domain_relevance_score=cand["domain_relevance_score"],
