@@ -167,6 +167,9 @@ async def generate_enriched_report(
     run_id: str = "",
     test_mode: bool = False,
     llm_router: Any = None,
+    domain: str | None = None,
+    anchors: list[str] | None = None,
+    gate: "DomainGate | None" = None,
 ) -> EnrichedReport:
     """Run full enriched report pipeline.
 
@@ -185,6 +188,9 @@ async def generate_enriched_report(
         progress_callback: Async callback invoked at each stage transition.
         run_id: Unique identifier for this pipeline run.
         test_mode: If True, process only 10-30 random gaps to save time.
+        domain: Optional per-run research domain; None keeps env/code default.
+        anchors: Optional per-run domain anchors for the S1 embedding filter.
+        gate: Optional per-run DomainGate for prompt vocabulary and keyword check.
 
     Returns:
         EnrichedReport with all real data.
@@ -232,6 +238,7 @@ async def generate_enriched_report(
 
     domain_filter = EmbeddingDomainFilter(
         embedding_api_base=f"{embedding_url}/v1",
+        domain_anchors=anchors,
     )
     await domain_filter.initialize()
 
@@ -605,6 +612,8 @@ async def generate_enriched_report(
         llm_model=llm_model,
         checkpoint_dir=cp_base / "main",
         on_item_done=_s7_item,
+        domain=domain,
+        gate=gate,
     )
 
     cross_domain_gaps = await _enrich_candidates(
@@ -617,6 +626,8 @@ async def generate_enriched_report(
         llm_model=llm_model,
         checkpoint_dir=cp_base / "cross_domain",
         on_item_done=_s7_item,
+        domain=domain,
+        gate=gate,
     )
 
     stage_duration = _elapsed(stage_start)
@@ -1088,6 +1099,8 @@ async def _enrich_candidates(
     llm_model: str,
     checkpoint_dir: Path | None = None,
     on_item_done: Any = None,
+    domain: str | None = None,
+    gate: "DomainGate | None" = None,
 ) -> list[EnrichedGap]:
     """Enrich candidates with real evidence and LLM assessment.
 
@@ -1241,6 +1254,8 @@ async def _enrich_candidates(
                             evidence=evidence,
                             llm_api_base=llm_api_base,
                             llm_model=llm_model if "/" in llm_model else f"openai/{llm_model}",
+                            domain=domain,
+                            gate=gate,
                         )
                         llm_assessment_dict = {
                             "paper_worthy": assessment.paper_worthy,

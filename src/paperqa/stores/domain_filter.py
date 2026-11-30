@@ -32,12 +32,16 @@ _DEFAULT_DOMAIN_ANCHORS: list[str] = [
 ]
 
 
-def get_domain_anchors() -> list[str]:
-    """Return domain anchors from env or defaults.
+def get_domain_anchors(anchors: list[str] | None = None) -> list[str]:
+    """Return domain anchors: explicit per-run list > DOMAIN_ANCHORS env > defaults.
 
-    Set DOMAIN_ANCHORS as a pipe-separated string to override, e.g.:
+    Set DOMAIN_ANCHORS as a pipe-separated string to override the defaults, e.g.:
     DOMAIN_ANCHORS="deep learning for NLP|transformer architectures|..."
     """
+    if anchors:
+        cleaned = [a.strip() for a in anchors if a and a.strip()]
+        if cleaned:
+            return cleaned
     env = os.getenv("DOMAIN_ANCHORS")
     if env:
         return [a.strip() for a in env.split("|") if a.strip()]
@@ -63,7 +67,10 @@ class EmbeddingDomainFilter:
         core_threshold: float | None = None,
         adjacent_threshold: float | None = None,
         cross_domain_threshold: float | None = None,
+        domain_anchors: list[str] | None = None,
     ):
+        # Per-run anchor override; None falls back to env/defaults at initialize().
+        self._anchors_override = domain_anchors
         self._api_base = embedding_api_base or os.getenv(
             "EMBEDDING_API_BASE", "http://10.0.1.17:8082/v1"
         )
@@ -94,7 +101,7 @@ class EmbeddingDomainFilter:
         if self._initialized:
             return
 
-        anchors = get_domain_anchors()
+        anchors = get_domain_anchors(self._anchors_override)
         logger.info(
             "Initializing EmbeddingDomainFilter — embedding %d anchors via %s ...",
             len(anchors),

@@ -15,7 +15,7 @@ import os
 import re
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from statistics import median
 from typing import Any
 
@@ -39,6 +39,32 @@ def _majority_verdict(verdicts: list[str], confidences: list[float]) -> tuple[st
     if len(winners) == 1:
         return winners[0], med
     return "insufficient_evidence", med
+
+
+# Deterministic keyword gate used when no per-run DomainGate is supplied;
+# identical to the pre-per-run-domain hardcoded list.
+_DEFAULT_GATE_KEYWORDS: list[str] = [
+    "bin", "pack", "packing", "container", "load", "loading",
+    "pallet", "palletizing", "knapsack", "cutting", "stock",
+    "3d", "three-dimensional", "warehouse", "stowage",
+]
+
+_DEFAULT_GATE_VENUES = "GECCO, ALIOR, PACK"
+
+
+@dataclass
+class DomainGate:
+    """Per-run domain gate vocabulary for the assessment prompt and checks.
+
+    Defaults reproduce the historical bin-packing constants exactly, so a run
+    without a gate behaves byte-identically to the pre-per-run-domain engine.
+    examples=None keeps the built-in calibration block; a list of 4 dicts with
+    keys topic/stats/verdict replaces it for custom domains.
+    """
+
+    keywords: list[str] = field(default_factory=lambda: list(_DEFAULT_GATE_KEYWORDS))
+    examples: list[dict] | None = None
+    venues: str = _DEFAULT_GATE_VENUES
 
 
 @dataclass
@@ -88,6 +114,8 @@ async def assess_gap_worthiness(
     evidence: "DetailedEvidence",
     llm_api_base: str,
     llm_model: str = "",
+    domain: str | None = None,
+    gate: "DomainGate | None" = None,
 ) -> PaperWorthinessAssessment:
     """
     Assess whether a gap candidate has potential for paper publication.
@@ -115,7 +143,8 @@ async def assess_gap_worthiness(
     if not any(llm_model.startswith(p) for p in ("openai/", "azure/", "claude/", "gemini/")):
         llm_model = f"openai/{llm_model}"
 
-    prompt = _build_assessment_prompt(gap, evidence)
+    domain_name = get_domain_name(domain)
+    prompt = _build_assessment_prompt(gap, evidence, domain_name=domain_name, gate=gate)
 
     # Retry up to 3 times if LLM fails to produce valid JSON
     max_retries = 3
@@ -166,7 +195,7 @@ async def assess_gap_worthiness(
             logger.info("S7 assessment samples %s in %.1fs", verdicts, elapsed)
 
             # Verify assessment against evidence (passes gap for domain check)
-            _verify_assessment_against_evidence(assessment, evidence, gap)
+            _verify_assessment_against_evidence(assessment, evidence, gap, gate=gate, domain_name=domain_name)
 
             return assessment
 
@@ -191,8 +220,19 @@ async def assess_gap_worthiness(
 def _build_assessment_prompt(
     gap: "GapCandidate",
     evidence: "DetailedEvidence",
+    domain_name: str | None = None,
+    gate: "DomainGate | None" = None,
 ) -> str:
-    """Build the LLM assessment prompt."""
+    """Build the LLM assessment prompt.
+
+    domain_name/gate default to the historical constants; with both at their
+    defaults the output is byte-identical to the pre-per-run-domain prompt
+    (pinned by test_domain_resolve against the reference fixture).
+    """
+    if domain_name is None:
+        domain_name = get_domain_name()
+    if gate is None:
+        gate = DomainGate()
 
     # Format evidence summary — show ALL supporting chunks (up to 15) for real differentiation
     evidence_summary = f"""
@@ -219,13 +259,13 @@ TOP RELEVANT PAPERS (by highest chunk score):
         evidence_summary += "\nNo supporting chunks found in corpus.\n"
 
     # Build domain relevance check
-    domain_terms = get_domain_name().lower()
+    domain_terms = domain_name.lower()
     core_terms_str = " ".join(gap.core_terms).lower()
 
     # Build the full prompt with explicit scoring rubric and calibration examples
-    prompt = f"""You are a senior academic reviewer at a top-tier conference (GECCO, ALIOR, PACK) specializing in {get_domain_name()}.
+    prompt = f"""You are a senior academic reviewer at a top-tier conference ({gate.venues}) specializing in {domain_name}.
 
-CRITICAL: Your assessment MUST be about {get_domain_name()}. If the gap is about a different field (electricity, drones, biology, etc), mark it "not_worthy" with confidence 0.9.
+CRITICAL: Your assessment MUST be about {domain_name}. If the gap is about a different field (electricity, drones, biology, etc), mark it "not_worthy" with confidence 0.9.
 
 Evaluate this research gap for paper publication potential.
 
@@ -267,21 +307,21 @@ SCORING RUBRIC — calibrate using these tiers:
 | 0.00-0.39  | Not viable | Off-domain, no evidence, already solved |
 
 PAPER_WORTHY DECISION:
-- "worthy" -> confidence >= 0.70 AND >= 10 unique papers AND directly about {get_domain_name()}
+- "worthy" -> confidence >= 0.70 AND >= 10 unique papers AND directly about {domain_name}
 - "not_worthy" -> wrong domain (confidence=0.95), already well-studied with no gap, or problem too narrow/solved
 - "insufficient_evidence" -> < 10 papers, OR no supporting chunks, OR cannot verify from evidence
 
 CRITICAL CALIBRATION: A gap with exactly 10 papers, specific to our domain, and recent activity should get confidence=0.72-0.75. Don't default everything to 0.82.
 
 CRITERIA (score each 1-5):
-1. DOMAIN_RELEVANCE: Is this ACTUALLY about {get_domain_name()}? If NO → not_worthy, confidence=0.9
+1. DOMAIN_RELEVANCE: Is this ACTUALLY about {domain_name}? If NO → not_worthy, confidence=0.9
 2. SPECIFICITY: Concrete problem? ("3D EBP with rotation" > "optimization approaches")
 3. EVIDENCE: >=10 unique papers in a real research area?
 4. ACTIONABILITY: Could a PhD student start tomorrow?
 5. TIMELINESS: Recent activity within last 3 years?
 
 IMPORTANT:
-- Score domain relevance FIRST. If gap is not about {get_domain_name()}, return not_worthy immediately.
+- Score domain relevance FIRST. If gap is not about {domain_name}, return not_worthy immediately.
 - Use the FULL confidence range. DO NOT cluster everything at 0.75-0.78.
 - Cite specific chunk numbers [1],[2] in reasoning.
 
@@ -290,12 +330,22 @@ Return ONLY a valid JSON object, no preamble, no explanation, no markdown:
     "paper_worthy": "worthy" or "not_worthy" or "insufficient_evidence",
     "confidence": 0.0-1.0,
     "recommended_paper_type": "survey" or "algorithm" or "application" or "theory" or null,
-    "reasoning": "Step 1: Is this about {get_domain_name()}? Step 2: Which rubric tier? Step 3: Cite chunks [1],[2].",
+    "reasoning": "Step 1: Is this about {domain_name}? Step 2: Which rubric tier? Step 3: Cite chunks [1],[2].",
     "concerns": ["Wrong domain? Too few papers? Stale? Too broad? Already solved?"],
     "suggested_focus": "If worthy: exact title/angle. Be specific.",
     "gap_explanation": "Literatürde tam olarak NE eksik? Hangi spesifik problem çözülmüş değil? 2-3 cümlede açıkla."
 }}
 """
+    if gate.examples:
+        # Custom calibration block for per-run domains; the default path keeps
+        # the block above untouched so the reference fixture stays byte-valid.
+        lines = []
+        for letter, ex in zip("ABCD", gate.examples):
+            lines.append(f'Example {letter}: "{ex["topic"]}" - {ex["stats"]}\n→ {ex["verdict"]}')
+        block = "CALIBRATION EXAMPLES (use these to calibrate your scoring):\n\n" + "\n\n".join(lines)
+        start = prompt.index("CALIBRATION EXAMPLES")
+        end = prompt.index("\n\n---", start)
+        prompt = prompt[:start] + block + prompt[end:]
     return prompt
 
 
@@ -303,6 +353,8 @@ def _verify_assessment_against_evidence(
     assessment: PaperWorthinessAssessment,
     evidence: "DetailedEvidence",
     gap: "GapCandidate | None" = None,
+    gate: "DomainGate | None" = None,
+    domain_name: str | None = None,
 ) -> None:
     """
     Verify LLM assessment against evidence constraints.
@@ -314,13 +366,13 @@ def _verify_assessment_against_evidence(
 
     # Rule 0: Domain relevance check — worthy gaps MUST be about our domain
     if assessment.paper_worthy == "worthy" and gap is not None:
-        domain_ok = _check_domain_relevance(gap, assessment)
+        domain_ok = _check_domain_relevance(gap, assessment, gate)
         if not domain_ok:
             assessment.paper_worthy = "not_worthy"
             assessment.confidence = min(assessment.confidence, 0.5)
             notes.append(
                 "Assessment changed to 'not_worthy': gap appears to be outside "
-                f"target domain ({get_domain_name()})."
+                f"target domain ({domain_name or get_domain_name()})."
             )
 
     # Rule 1: If < 10 papers, cannot be "worthy" with high confidence
@@ -362,15 +414,15 @@ def _verify_assessment_against_evidence(
     assessment.verification_notes = "; ".join(notes) if notes else None
 
 
-def _check_domain_relevance(gap: "GapCandidate", assessment: PaperWorthinessAssessment) -> bool:
+def _check_domain_relevance(
+    gap: "GapCandidate",
+    assessment: PaperWorthinessAssessment,
+    gate: "DomainGate | None" = None,
+) -> bool:
     """Deterministic domain check. Returns True if gap appears to be about our domain."""
-    domain_name = get_domain_name().lower()
-    # Extract key domain terms
-    domain_keywords = [
-        "bin", "pack", "packing", "container", "load", "loading",
-        "pallet", "palletizing", "knapsack", "cutting", "stock",
-        "3d", "three-dimensional", "warehouse", "stowage",
-    ]
+    # Key domain terms come from the per-run gate; the default list is the
+    # historical bin-packing keyword set.
+    domain_keywords = list(gate.keywords) if gate is not None else list(_DEFAULT_GATE_KEYWORDS)
 
     # Check gap title, description, core terms, and reasoning
     text_to_check = (
@@ -541,12 +593,17 @@ def _find_json_object_from_brace(text: str, brace_pos: int) -> tuple[dict | None
         return None, end_pos
 
 
-def get_domain_name() -> str:
+# Code default for the target research domain. Kept in sync with
+# api/domain_resolve.DEFAULT_DOMAIN (pinned by test_domain_resolve).
+DEFAULT_DOMAIN_NAME = "3D bin packing and container loading optimization"
+
+
+def get_domain_name(domain: str | None = None) -> str:
     """Get the domain name for the assessment context.
 
-    Set DOMAIN_NAME env var to override (e.g. "deep learning for medical imaging").
+    Precedence: explicit per-run domain > DOMAIN_NAME env var
+    (e.g. "deep learning for medical imaging") > code default.
     """
-    return os.environ.get(
-        "DOMAIN_NAME",
-        "3D bin packing and container loading optimization",
-    )
+    if domain and domain.strip():
+        return domain.strip()
+    return os.environ.get("DOMAIN_NAME", DEFAULT_DOMAIN_NAME)
