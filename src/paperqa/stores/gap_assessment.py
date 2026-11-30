@@ -449,8 +449,14 @@ async def _call_llm(
     max_tokens: int,
     n: int = 1,
 ) -> list[str]:
-    """Call LLM and return one completion text per sample (n choices)."""
-    import litellm
+    """Call the OpenAI-compatible server directly; one text per choice (n).
+
+    litellm's client stack (openai/httpx/h11 on Python 3.14) never completed a
+    response inside the long-lived API process while curl and raw httpx POSTs
+    to the same server finished in seconds, so this path is direct httpx:
+    bounded timeout, one retry, Connection close (no pool reuse).
+    """
+    import httpx
 
     try:
         from api.activity import touch_llm as _touch_llm
@@ -466,24 +472,38 @@ async def _call_llm(
         or os.getenv("LITELLM_OPENAI_API_KEY")
         or "sk-local-not-used"
     )
+    url = llm_api_base.rstrip("/") + "/chat/completions"
+    model = llm_model.split("/", 1)[1] if "/" in llm_model and llm_model.startswith("openai/") else llm_model
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": temperature,
+        # No json_schema: LM Studio ignores it, model outputs reasoning + JSON.
+        # 4000 stays hardcoded (thinking preamble); honoring smaller params truncates JSON.
+        "max_tokens": 4000,
+        "n": n,
+    }
+    timeout = float(os.getenv("LLM_REQUEST_TIMEOUT", "300"))
 
-    response = await litellm.acompletion(
-        model=llm_model,
-        api_base=llm_api_base,
-        api_key=api_key,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=temperature,
-        max_tokens=4000,
-        n=n,
-        # Bound every call: a dead pooled keep-alive must never hang the worker.
-        timeout=float(os.getenv("LLM_REQUEST_TIMEOUT", "300")),
-        num_retries=1,
-        extra_headers={"Connection": "close"},
-        # No json_schema — LM Studio ignores it, model outputs reasoning + JSON
-    )
+    response: dict | None = None
+    last_error: Exception | None = None
+    for _attempt in range(2):
+        try:
+            async with httpx.AsyncClient(
+                timeout=timeout,
+                headers={"Authorization": f"Bearer {api_key}", "Connection": "close"},
+            ) as client:
+                resp = await client.post(url, json=payload)
+                resp.raise_for_status()
+                response = resp.json()
+                break
+        except Exception as exc:
+            last_error = exc
+    if response is None:
+        raise last_error if last_error else RuntimeError("llm call failed")
 
     texts: list[str] = []
-    for i in range(len(response["choices"])):
+    for i in range(len(response.get("choices", []))):
         msg = response["choices"][i]["message"]
         content = msg.get("content", "") or ""
         reasoning = msg.get("reasoning_content", "") or ""

@@ -353,7 +353,58 @@ async def _llm_json(
         max_tokens=1500,
         n=1,
     )
-    return _extract_json(texts[0]) if texts else None
+    if not texts:
+        return None
+    obj = _extract_json(texts[0])
+    if obj is None:
+        obj = _extract_profile_json(texts[0])
+    return obj if isinstance(obj, dict) else None
+
+
+def _extract_profile_json(text: str) -> dict | None:
+    """Lenient extractor for the profile prompt: any balanced JSON object.
+
+    The gate's _extract_json only honors paper_worthy dicts; the profile JSON
+    carries no such key and the thinking model emits it as bare prose (measured:
+    full JSON after a thinking preamble, no code fences), so brace-scan instead.
+    Prefer the dict that looks like a DomainProfile (has "label")."""
+    import json as _json
+
+    starts = [i for i, ch in enumerate(text) if ch == "{"]
+    best: dict | None = None
+    for start in starts:
+        depth = 0
+        in_str = False
+        esc = False
+        for i in range(start, len(text)):
+            ch = text[i]
+            if esc:
+                esc = False
+                continue
+            if ch == "\\" and in_str:
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if in_str:
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        obj = _json.loads(text[start : i + 1])
+                    except ValueError:
+                        break
+                    if isinstance(obj, dict):
+                        if "label" in obj:
+                            return obj
+                        if best is None:
+                            best = obj
+                    break
+    return best
 
 
 async def _profile_cluster(
