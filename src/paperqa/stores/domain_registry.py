@@ -309,12 +309,20 @@ Return ONLY a valid JSON object, no preamble, no markdown:
   "venues": "TOP, VENUE, NAMES"}}"""
 
 
-async def _llm_json(prompt: str) -> dict | None:
-    """One LLM call returning a parsed JSON object or None."""
+async def _llm_json(
+    prompt: str,
+    llm_api_base: str | None = None,
+    llm_model: str | None = None,
+) -> dict | None:
+    """One LLM call returning a parsed JSON object or None.
+
+    Callers pass the router-resolved server; env stays only as the fallback
+    for manual use (an unreachable default would otherwise produce an empty
+    registry with zero profiles)."""
     from paperqa.stores.gap_assessment import _call_llm, _extract_json
 
-    api_base = os.getenv("LLM_URL", "http://10.0.1.20:8005/v1")
-    model = os.getenv("LLM_MODEL", "Qwen/Qwen3.6-35B-A3B")
+    api_base = llm_api_base or os.getenv("LLM_URL", "http://10.0.1.20:8005/v1")
+    model = llm_model or os.getenv("LLM_MODEL", "Qwen/Qwen3.6-35B-A3B")
     if not any(model.startswith(p) for p in _MODEL_PREFIXES):
         model = f"openai/{model}"
     texts = await _call_llm(
@@ -336,7 +344,7 @@ async def _profile_cluster(
     """Ask the LLM for a DomainProfile vocabulary for one cluster; None if unusable."""
     prompt = _PROFILE_PROMPT.format(sample=str(cluster.get("sample_text", ""))[:4000])
     try:
-        obj = await _llm_json(prompt)
+        obj = await _llm_json(prompt, llm_api_base=llm_api_base, llm_model=llm_model)
     except Exception as exc:
         logger.warning("profile LLM call failed for topic %s: %s", cluster.get("topic_id"), exc)
         return None
