@@ -66,6 +66,12 @@ class PipelineProgress:
     # Intra-stage progress (set by long-running stage loops for ETA display)
     items_done: int | None = None
     items_total: int | None = None
+    # Provisional tile counters: final candidate count once selected and the
+    # running worthy tally during assessment. The UI shows these live (with a
+    # pulse) while the run is in flight, so stale numbers from the previous
+    # report never look current and zero never looks broken.
+    live_total_candidates: int | None = None
+    live_worthy: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -211,12 +217,18 @@ async def generate_enriched_report(
     async def _update_progress(
         stage: int, name: str, detail: str = "",
         items_done: int | None = None, items_total: int | None = None,
+        live_total_candidates: int | None = None, live_worthy: int | None = None,
     ) -> None:
         progress.current_stage = stage
         progress.stage_name = name
         progress.stage_detail = detail
         progress.items_done = items_done
         progress.items_total = items_total
+        # None means "not carried in this event"; keep the earlier value.
+        if live_total_candidates is not None:
+            progress.live_total_candidates = live_total_candidates
+        if live_worthy is not None:
+            progress.live_worthy = live_worthy
         progress.updated_at = datetime.now(timezone.utc).isoformat()
         if progress_callback:
             try:
@@ -522,6 +534,9 @@ async def generate_enriched_report(
 
     # ── Stage 6: Humanize topics (LLM) ──────────────────────────────────
     num_topics = len(main_candidates + cross_candidates)
+    # The tile total is final from here on: test-mode sampling (if any) has
+    # already pruned, stage 6 and 7 only enrich these candidates.
+    progress.live_total_candidates = num_topics
     # Read parallel count from DGX_PARALLEL_REQUESTS env var (set via --parallel N)
     humanize_concurrent = max(1, int(os.getenv("DGX_PARALLEL_REQUESTS", "1")))
     _plog(
@@ -592,7 +607,7 @@ async def generate_enriched_report(
     stage_start = datetime.now(timezone.utc)
 
     cp_base = output_path / "checkpoints"
-    _s7_state = {"done": 0, "total": len(main_candidates) + len(cross_candidates)}
+    _s7_state = {"done": 0, "total": len(main_candidates) + len(cross_candidates), "worthy": 0}
 
     async def _s7_item(_done: int, _total: int) -> None:
         _s7_state["done"] += 1
@@ -600,6 +615,20 @@ async def generate_enriched_report(
             7, "Evidence Collection & LLM Assessment",
             f"{_s7_state['done']}/{_s7_state['total']} candidates enriched",
             items_done=_s7_state["done"], items_total=_s7_state["total"],
+            live_total_candidates=_s7_state["total"], live_worthy=_s7_state["worthy"],
+        )
+
+    async def _s7_assessed(gap: "EnrichedGap") -> None:
+        # Counts every candidate that reaches a verdict, checkpoint hits
+        # included, so a resumed run restores the tally instead of restarting.
+        assessment = gap.llm_assessment
+        if assessment and assessment.get("paper_worthy") == "worthy":
+            _s7_state["worthy"] += 1
+        await _update_progress(
+            7, "Evidence Collection & LLM Assessment",
+            f"{_s7_state['done']}/{_s7_state['total']} candidates enriched",
+            items_done=_s7_state["done"], items_total=_s7_state["total"],
+            live_total_candidates=_s7_state["total"], live_worthy=_s7_state["worthy"],
         )
 
     enriched_gaps = await _enrich_candidates(
@@ -612,6 +641,7 @@ async def generate_enriched_report(
         llm_model=llm_model,
         checkpoint_dir=cp_base / "main",
         on_item_done=_s7_item,
+        on_assessed=_s7_assessed,
         domain=domain,
         gate=gate,
     )
@@ -626,6 +656,7 @@ async def generate_enriched_report(
         llm_model=llm_model,
         checkpoint_dir=cp_base / "cross_domain",
         on_item_done=_s7_item,
+        on_assessed=_s7_assessed,
         domain=domain,
         gate=gate,
     )
@@ -1123,6 +1154,7 @@ async def _enrich_candidates(
     llm_model: str,
     checkpoint_dir: Path | None = None,
     on_item_done: Any = None,
+    on_assessed: Any = None,
     domain: str | None = None,
     gate: "DomainGate | None" = None,
 ) -> list[EnrichedGap]:
@@ -1328,7 +1360,14 @@ async def _enrich_candidates(
     async def _traced_task(i: int, cand: dict[str, Any]):
         nonlocal done_counter
         try:
-            return await _enrich_single_gap(i, cand)
+            result = await _enrich_single_gap(i, cand)
+            if on_assessed:
+                # Verdict tally for the live tile; checkpoint hits count too.
+                try:
+                    await on_assessed(result)
+                except Exception:
+                    pass
+            return result
         finally:
             done_counter += 1
             if on_item_done:
