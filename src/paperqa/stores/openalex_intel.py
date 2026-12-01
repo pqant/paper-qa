@@ -18,6 +18,7 @@ openalex_intel collection only.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -35,6 +36,8 @@ logger = logging.getLogger(__name__)
 _OPENALEX_BASE = "https://api.openalex.org"
 _INTEL_COLLECTION = "openalex_intel"
 _CACHE_TTL_HOURS = 72.0
+_RETRY_ATTEMPTS = 5
+_RETRY_BACKOFF_S = 2.0
 _SEARCH_PHRASES = ("remains unexplored", "little is known")
 
 HttpGet = Callable[..., Awaitable[dict]]
@@ -113,10 +116,20 @@ async def _default_http_get(url: str, params: dict | None = None) -> dict:
     if mailto:
         merged["mailto"] = mailto
     base = str(parsed.copy_with(query=None))
+    # Anonymous-pool bursts draw 429s (measured 2026-12-01: a 59-label force
+    # refresh dropped 37 labels to n/a). Exponential backoff keeps the worker
+    # alive; persistent failure still raises so the card stores None.
     async with httpx.AsyncClient(timeout=60.0) as client:
-        resp = await client.get(base, params=merged)
-        resp.raise_for_status()
-        return resp.json()
+        delay = _RETRY_BACKOFF_S
+        for attempt in range(_RETRY_ATTEMPTS):
+            resp = await client.get(base, params=merged)
+            if resp.status_code in (429, 502, 503, 504) and attempt < _RETRY_ATTEMPTS - 1:
+                await asyncio.sleep(delay)
+                delay *= 2
+                continue
+            resp.raise_for_status()
+            return resp.json()
+        raise RuntimeError("unreachable")
 
 
 async def _collect_signals(label: str, get: HttpGet) -> dict:
