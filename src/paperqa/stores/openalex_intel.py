@@ -2,7 +2,7 @@
 
 Feeds the Domain Review cards with the five raw counts the spec pins (works in
 the last three years, per-year growth, review count, and the sum of the two
-"remains unexplored"/"little is known" confession searches) plus ten external
+"remains unexplored"/"little is known" gap-phrase searches) plus ten external
 sample titles. Every number comes from a meta.count on a filtered /works
 query after the label is matched to an OpenAlex topic id; abstracts are never
 downloaded into the main pipeline. Results are cached for 72h under
