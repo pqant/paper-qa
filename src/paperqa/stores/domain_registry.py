@@ -221,6 +221,25 @@ def start_refresh(**worker_kwargs) -> bool:
     return True
 
 
+_signals_task: asyncio.Task | None = None
+
+
+def start_refresh_signals() -> bool:
+    """Launch the OpenAlex-only signals refresh if none is running (F9).
+
+    Re-fetches showcase signals for the stored labels without re-clustering
+    or LLM profiling. Must be called from a running event loop."""
+    global _signals_task
+    with _registry_lock():
+        reg = load_registry()
+        if reg["refresh"]["state"] == "running" and not _refresh_is_stale(reg["refresh"]):
+            return False
+        reg["refresh"] = {"state": "running", "pct": 0, "error": None, "updated_at": _now_iso()}
+        save_registry(reg)
+    _signals_task = asyncio.create_task(refresh_signals_worker())
+    return True
+
+
 def _set_refresh(**changes) -> None:
     with _registry_lock():
         reg = load_registry()
@@ -241,7 +260,7 @@ async def refresh_worker(llm_api_base: str | None = None, llm_model: str | None 
             profile = await _profile_cluster(cluster, llm_api_base=llm_api_base, llm_model=llm_model)
             if profile is None:
                 continue
-            profile.openalex = await _fetch_openalex(profile.label)
+            profile.openalex = await _fetch_openalex(profile.label, force=True)
             await _store_intel_seeds(profile)
             profile.corpus_paper_count = await _count_corpus(profile.anchors)
             profile.status = (
@@ -257,6 +276,35 @@ async def refresh_worker(llm_api_base: str | None = None, llm_model: str | None 
         logger.info("domain registry refresh complete: %d profiles", len(profiles))
     except Exception as exc:
         logger.exception("domain registry refresh failed")
+        _set_refresh(state="error", error=str(exc)[:200])
+
+
+async def refresh_signals_worker() -> None:
+    """OpenAlex-only pass over the stored labels (no BERTopic, no LLM).
+
+    Per-domain signals are collected first, then written back in one locked
+    read-modify-write so listing never renders half-updated cards. A failed
+    fetch for a label stores None (the card then renders n/a fields instead
+    of repeating stale global numbers)."""
+    try:
+        reg = load_registry()
+        domains = [p for p in reg["domains"] if p.get("label")]
+        updates: dict[str, dict | None] = {}
+        for i, profile in enumerate(domains):
+            key = str(profile.get("key"))
+            updates[key] = await _fetch_openalex(str(profile["label"]), force=True)
+            _set_refresh(pct=int(100 * (i + 1) / max(len(domains), 1)))
+        with _registry_lock():
+            fresh = load_registry()
+            for stored in fresh["domains"]:
+                key = str(stored.get("key"))
+                if key in updates:
+                    stored["openalex"] = updates[key]
+            fresh["refresh"] = {"state": "idle", "pct": 100, "error": None, "updated_at": _now_iso()}
+            save_registry(fresh)
+        logger.info("domain registry signals refresh complete: %d labels", len(updates))
+    except Exception as exc:
+        logger.exception("domain registry signals refresh failed")
         _set_refresh(state="error", error=str(exc)[:200])
 
 
@@ -441,12 +489,15 @@ async def _profile_cluster(
     )
 
 
-async def _fetch_openalex(label: str) -> dict | None:
-    """OpenAlex showcase signals via Task 8 module; None on any failure."""
+async def _fetch_openalex(label: str, force: bool = False) -> dict | None:
+    """OpenAlex showcase signals via Task 8 module; None on any failure.
+
+    force=True bypasses the 72h OpenAlex cache: both refresh paths must see
+    the live API, otherwise a poisoned cache entry survives the fix."""
     try:
         from paperqa.stores.openalex_intel import fetch_signals
 
-        return await fetch_signals(label)
+        return await fetch_signals(label, force=force)
     except Exception as exc:
         logger.warning("openalex signals unavailable for '%s': %s", label, exc)
         return None

@@ -95,16 +95,26 @@ def _with_age(entry: dict) -> dict:
 
 
 async def _default_http_get(url: str, params: dict | None = None) -> dict:
-    """Polite-pool GET: adds api_key and mailto when configured."""
-    extra = dict(params or {})
+    """Polite-pool GET: adds api_key and mailto when configured.
+
+    httpx REPLACES (not merges) the URL query when a params dict is passed,
+    so the query callers embed in the URL must be folded into the params dict
+    here. Measured 2026-12-01: without this every call arrived as a bare
+    api_key request and OpenAlex silently served unfiltered global data (one
+    topic for every search label, the global 297M count for every filter).
+    """
+    parsed = httpx.URL(url)
+    merged = dict(parsed.params)
+    merged.update(params or {})
     key = os.getenv("OPENALEX_API_KEY", "")
     mailto = os.getenv("OPENALEX_MAILTO", "")
     if key:
-        extra["api_key"] = key
+        merged["api_key"] = key
     if mailto:
-        extra["mailto"] = mailto
+        merged["mailto"] = mailto
+    base = str(parsed.copy_with(query=None))
     async with httpx.AsyncClient(timeout=60.0) as client:
-        resp = await client.get(url, params=extra)
+        resp = await client.get(base, params=merged)
         resp.raise_for_status()
         return resp.json()
 
@@ -125,11 +135,16 @@ async def _collect_signals(label: str, get: HttpGet) -> dict:
         "&group_by=publication_year"
     )
     counts: dict[int, int] = {}
-    for row in years.get("results") or []:
+    # The current OpenAlex API returns group rows under a top-level
+    # "group_by" key; "results" is kept for the historical shape.
+    for row in (years.get("results") or years.get("group_by") or []):
         try:
             counts[int(row["key"])] = int(row.get("count", 0))
         except (KeyError, TypeError, ValueError):
             continue
+    # Future-dated preprint buckets (year > now) would poison the growth
+    # window with near-zero counts, so the window stays inside known years.
+    counts = {y: c for y, c in counts.items() if y <= cur_year}
     external_3y = sum(counts.values())
     if len(counts) >= 2:
         y1 = counts[min(counts)]
@@ -139,14 +154,14 @@ async def _collect_signals(label: str, get: HttpGet) -> dict:
         growth = 0.0
 
     reviews = await get(
-        f"{_OPENALEX_BASE}/works?filter={quote(f'topics.id:{topic_id},works_type:review')}&per-page=0"
+        f"{_OPENALEX_BASE}/works?filter={quote(f'topics.id:{topic_id},type:review')}&per-page=1"
     )
     survey_count = int((reviews.get("meta") or {}).get("count", 0))
 
     gap_phrase_count = 0
     for phrase in _SEARCH_PHRASES:
         resp = await get(
-            f"{_OPENALEX_BASE}/works?filter={topic_filter}&search={quote(phrase)}&per-page=0"
+            f"{_OPENALEX_BASE}/works?filter={topic_filter}&search={quote(phrase)}&per-page=1"
         )
         gap_phrase_count += int((resp.get("meta") or {}).get("count", 0))
 
@@ -167,19 +182,23 @@ async def _collect_signals(label: str, get: HttpGet) -> dict:
     }
 
 
-async def fetch_signals(label: str, *, http_get: HttpGet | None = None) -> dict:
+async def fetch_signals(
+    label: str, *, http_get: HttpGet | None = None, force: bool = False
+) -> dict:
     """Five showcase counts + 10 sample titles for a domain label.
 
     72h cache; on a cache hit or a failed network fetch the stored data is
     returned with age_hours added instead of raising. Raises only when there
-    is neither a cached entry nor a successful fetch.
+    is neither a cached entry nor a successful fetch. force=True skips the
+    cache read so a signals refresh after an upstream fix never reuses a
+    poisoned entry, while still storing the fresh result on success.
     """
     get = http_get or _default_http_get
     cache = _load_cache()
     slug = _slug(label)
     entry = cache["entries"].get(slug)
 
-    if entry:
+    if entry and not force:
         age = _entry_age_hours(entry)
         if age is not None and age < _CACHE_TTL_HOURS:
             return _with_age(entry)
@@ -187,9 +206,12 @@ async def fetch_signals(label: str, *, http_get: HttpGet | None = None) -> dict:
     try:
         data = await _collect_signals(label, get)
     except Exception as exc:
-        if entry:
+        if entry and not force:
             logger.warning("openalex signals stale for %r: %s", label, exc)
             return _with_age(entry)
+        # A force refresh wants fresh truth only: reviving a poisoned stale
+        # entry here would re-hide exactly the bug a refresh is meant to fix,
+        # so it raises and the card stores None (n/a fields) instead.
         raise
 
     cache["entries"][slug] = {"data": data, "fetched_at": _now_iso()}
