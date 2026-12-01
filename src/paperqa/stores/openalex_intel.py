@@ -195,6 +195,16 @@ async def _collect_signals(label: str, get: HttpGet) -> dict:
     }
 
 
+_POISON_SURVEY_THRESHOLD = 1_000_000  # measured global poisoning was 297,357,678
+
+
+def _is_poisoned(data: dict) -> bool:
+    """A topic cannot hold a million surveys; that shape means the request
+    lost its filter and got the whole-of-OpenAlex counts back."""
+    survey = data.get("survey_count")
+    return isinstance(survey, (int, float)) and survey >= _POISON_SURVEY_THRESHOLD
+
+
 async def fetch_signals(
     label: str, *, http_get: HttpGet | None = None, force: bool = False
 ) -> dict:
@@ -222,9 +232,15 @@ async def fetch_signals(
         if entry and not force:
             logger.warning("openalex signals stale for %r: %s", label, exc)
             return _with_age(entry)
-        # A force refresh wants fresh truth only: reviving a poisoned stale
-        # entry here would re-hide exactly the bug a refresh is meant to fix,
-        # so it raises and the card stores None (n/a fields) instead.
+        # A force refresh never revives a poisoned stale entry: that would
+        # re-hide exactly the bug a refresh is meant to fix. A SANE entry
+        # (fetched by fixed code earlier) is genuine data though, and the
+        # 429-throttled retry pass must not wipe it to n/a (measured
+        # 2026-12-01: the retry destroyed the 20 cards the first pass had
+        # already filled).
+        if entry and not _is_poisoned(entry.get("data") or {}):
+            logger.warning("openalex force refresh failed for %r, keeping sane cache entry: %s", label, exc)
+            return _with_age(entry)
         raise
 
     cache["entries"][slug] = {"data": data, "fetched_at": _now_iso()}
