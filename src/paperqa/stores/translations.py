@@ -75,8 +75,19 @@ async def _default_llm(prompt: str, llm_api_base: str, llm_model: str,
 def _build_prompt(texts: list[str], target_lang: str) -> str:
     payload = json.dumps(texts, ensure_ascii=False)
     language = {"tr": "Turkish"}.get(target_lang, target_lang)
+    register = ""
+    if target_lang == "tr":
+        # Owner audit 2026-12-01: showcase Turkish must read like a published
+        # Turkish paper, not a literal gloss; invented one-off labels are banned.
+        register = (
+            " Write in plain natural academic Turkish the way published Turkish "
+            'research papers write: use terminology established in the literature '
+            '(for example translate "research gap" as "araştırma boşluğu"), never '
+            "invent words no Turkish academic actually uses, and render idioms by "
+            "their meaning rather than translating them word for word. "
+        )
     return (
-        f"Translate each academic string below into {language}. Keep technical terms "
+        f"Translate each academic string below into {language}.{register}Keep technical terms "
         "(model names, algorithm names, dataset names, acronyms) in their original "
         "English form. Output ONLY a JSON array of exactly the same length as the "
         "input array, each element the translated string, no markdown, no preamble.\n"
