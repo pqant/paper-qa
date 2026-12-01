@@ -448,6 +448,7 @@ async def _call_llm(
     temperature: float,
     max_tokens: int,
     n: int = 1,
+    chat_template_kwargs: dict | None = None,
 ) -> list[str]:
     """Call the OpenAI-compatible server directly; one text per choice (n).
 
@@ -474,15 +475,21 @@ async def _call_llm(
     )
     url = llm_api_base.rstrip("/") + "/chat/completions"
     model = llm_model.split("/", 1)[1] if "/" in llm_model and llm_model.startswith("openai/") else llm_model
+    # 4000 floor covers the thinking preamble on reasoning models; honoring a
+    # smaller caller param would truncate the JSON answer (measured cp-319).
+    # Callers that need more headroom (long measured-evidence prompts) ask.
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": temperature,
         # No json_schema: LM Studio ignores it, model outputs reasoning + JSON.
-        # 4000 stays hardcoded (thinking preamble); honoring smaller params truncates JSON.
-        "max_tokens": 4000,
+        "max_tokens": max(4000, int(max_tokens)),
         "n": n,
     }
+    if chat_template_kwargs:
+        # vLLM accepts per-request chat-template switches; suggestions use it
+        # to disable thinking so the answer fits inside the token budget.
+        payload["chat_template_kwargs"] = chat_template_kwargs
     timeout = float(os.getenv("LLM_REQUEST_TIMEOUT", "300"))
 
     response: dict | None = None
@@ -506,7 +513,9 @@ async def _call_llm(
     for i in range(len(response.get("choices", []))):
         msg = response["choices"][i]["message"]
         content = msg.get("content", "") or ""
-        reasoning = msg.get("reasoning_content", "") or ""
+        # vLLM's reasoning parser emits the thinking under "reasoning";
+        # other servers (LM Studio) use "reasoning_content".
+        reasoning = msg.get("reasoning_content", "") or msg.get("reasoning", "") or ""
 
         # Try content first (normal case: JSON in content)
         if content and _extract_json(content):

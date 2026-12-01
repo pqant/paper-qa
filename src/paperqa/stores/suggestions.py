@@ -54,12 +54,14 @@ class SuggestionsUnavailable(Exception):
 
 
 async def _default_llm(prompt: str, llm_api_base: str, llm_model: str,
-                       temperature: float, max_tokens: int, n: int = 1) -> list[str]:
+                       temperature: float, max_tokens: int, n: int = 1,
+                       chat_template_kwargs: dict | None = None) -> list[str]:
     from paperqa.stores.gap_assessment import _call_llm
 
     return await _call_llm(
         prompt=prompt, llm_api_base=llm_api_base, llm_model=llm_model,
         temperature=temperature, max_tokens=max_tokens, n=n,
+        chat_template_kwargs=chat_template_kwargs,
     )
 
 
@@ -110,9 +112,15 @@ async def generate_suggestions(
     call = llm_call or _default_llm
     prompt = _build_prompt(lang, evidence)
     try:
+        # thinking off: the measured-evidence prompt makes the model's internal
+        # reasoning so long it exhausts the whole token budget and never
+        # starts the answer (measured cp-319: finish_reason=length, 4000
+        # reasoning tokens, empty content). The 8000 budget keeps headroom
+        # for servers that ignore the thinking switch.
         raws = await call(
             prompt=prompt, llm_api_base=llm_api_base, llm_model=llm_model,
-            temperature=0.4, max_tokens=1200,
+            temperature=0.4, max_tokens=8000,
+            chat_template_kwargs={"enable_thinking": False},
         )
     except SuggestionsUnavailable:
         raise
