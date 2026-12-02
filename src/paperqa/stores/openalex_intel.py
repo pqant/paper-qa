@@ -251,12 +251,23 @@ async def fetch_signals(
 
 
 async def fetch_doi_list(
-    topic_id: str, n: int = 60, *, http_get: HttpGet | None = None
+    topic_id: str,
+    n: int = 60,
+    *,
+    from_year: int | None = None,
+    http_get: HttpGet | None = None,
 ) -> list[dict]:
-    """Top-n works for a topic as {doi, title, year, cited_by_count} rows."""
+    """Top-n works for a topic as {doi, title, year, cited_by_count} rows.
+
+    from_year, when set, keeps only works published on or after Jan 1 of that
+    year (OpenAlex from_publication_date filter); sorting stays by citations.
+    """
     get = http_get or _default_http_get
+    flt = f"topics.id:{topic_id}"
+    if from_year:
+        flt += f",from_publication_date:{int(from_year)}-01-01"
     url = (
-        f"{_OPENALEX_BASE}/works?filter={quote(f'topics.id:{topic_id}')}"
+        f"{_OPENALEX_BASE}/works?filter={quote(flt)}"
         f"&sort=cited_by_count%3Adesc&per-page={int(n)}"
     )
     resp = await get(url)
